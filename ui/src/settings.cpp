@@ -7555,8 +7555,8 @@ namespace banana
 				? "SuperDrastic: DraStic onto both panels, the fastest. BananaDS: Banana's own emulator (melonDS's core), the most "
 				  "accurate. The choice is for this game only; the others follow Settings > Nintendo DS > Emulator."
 				: row == PG_MP
-				? "Play local wireless DS multiplayer over Wi-Fi (Multi-Card or DS Download Play) using pixelado-core-bananads. "
-				  "Host shows this handheld's local IP; Join connects to a host's IP. Works with both TF1 and SD2 ROMs."
+				? "Play local wireless DS multiplayer over Wi-Fi LAN, routerless Car Hotspot, or USB-C Direct (Multi-Card or DS Download Play) "
+				  "using pixelado-core-bananads. Fast-forward is locked during multiplayer. Works with both TF1 and SD2 ROMs."
 				: row == PG_SHADER ? (plus ? joinTr(GAME_SHADER_HELP, PLUS_SHADER_NOTE) : std::string(GAME_SHADER_HELP))
 				: row == PG_3D ? "SuperDrastic (DraStic) only. On draws the DS's 3D beside the game, the faster way; Off draws it in step with "
 				  "the game, for a game whose 3D shows on the wrong screen or a frame late (the Dragon Quest games). The others follow "

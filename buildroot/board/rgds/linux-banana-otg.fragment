@@ -8,8 +8,11 @@ CONFIG_USB_GADGET=y
 CONFIG_USB_DWC3_DUAL_ROLE=y
 CONFIG_USB_ROLE_SWITCH=y
 CONFIG_EXTCON=y
-# the gadget stack only for that: no gadget functions (ROCKNIX's USB networking, mass storage, FunctionFS through
-# configfs), no debug files, and no DWC2 (the RK3326's controller; the RK3566/RK3568 has none)
-# CONFIG_USB_CONFIGFS is not set
+# USB-C Direct multiplayer (mp-usb): legacy g_ether module + ConfigFS CDC ECM gadget support for USB Guest mode
+# (Host-side cdc_ether is already built in via linux-rocknix.config). Keep debug files and DWC2 disabled.
+CONFIG_USB_ETH=m
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_F_ECM=m
 # CONFIG_USB_GADGET_DEBUG_FILES is not set
 # CONFIG_USB_DWC2 is not set

@@ -1,0 +1,6 @@
+config BR2_PACKAGE_LIBENET
+	bool "libenet"
+	help
+	  ENet reliable UDP networking library (http://enet.bespin.org/), built
+	  as a static staging library for pixelado-core-bananads local wireless
+	  DS multiplayer.

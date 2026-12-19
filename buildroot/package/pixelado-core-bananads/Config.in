@@ -1,0 +1,13 @@
+config BR2_PACKAGE_PIXELADO_CORE_BANANADS
+	bool "pixelado-core-bananads"
+	depends on BR2_TOOLCHAIN_USES_GLIBC
+	depends on BR2_INSTALL_LIBSTDCPP
+	select BR2_PACKAGE_LIBDRM
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_ZLIB
+	select BR2_PACKAGE_LIBENET
+	help
+	  Multiplayer-enabled BananaDS core (melonDS + ENet LAN, DS Download Play,
+	  fast-forward lockout, and menu-pause sync patches from pixelado-cores).
+	  Installed as /usr/bin/pixelado-core-bananads alongside stock /usr/bin/bananads;
+	  launched by /usr/libexec/banana/run-nds-mp.

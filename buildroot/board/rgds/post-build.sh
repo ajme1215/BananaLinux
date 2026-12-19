@@ -33,3 +33,9 @@ if [ -x "$T/usr/libexec/bluetooth/bluetoothd" ]; then
     # (and bluez-alsa's volume per device, kept with them)
     ln -sfn /run/banana/bluealsa "$T/var/lib/bluealsa"
 fi
+# Ensure DS multiplayer helper scripts remain executable even when the overlay comes from a Windows/NTFS checkout
+for s in run-nds-mp mp-hotspot mp-usb; do
+    if [ -f "$T/usr/libexec/banana/$s" ]; then
+        chmod 0755 "$T/usr/libexec/banana/$s"
+    fi
+done

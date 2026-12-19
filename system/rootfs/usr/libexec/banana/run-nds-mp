@@ -62,10 +62,13 @@ export BANANADS_FRONTEND=kms BANANADS_SAVE_DIR=/data/saves/nds BANANADS_STATE_DI
 export BANANADS_LOG_FILE=$L/bananads.log
 
 # Settings > Nintendo DS > Buttons (nds-buttons).
+# Fast-forward (ff / ffhold) is always stripped here as a belt-and-suspenders guard in addition to the core lockout.
 NDS_BTN=${NDS_BUTTONS:-/usr/libexec/banana/nds-buttons}
 if [ -x "$NDS_BTN" ]; then
     for b in l2 r2 l3 r3; do
-        export "BANANADS_INPUT_$(echo "$b" | tr a-z A-Z)=$("$NDS_BTN" get "$b")"
+        v=$("$NDS_BTN" get "$b")
+        case "$v" in ff|ffhold) v=none ;; esac
+        export "BANANADS_INPUT_$(echo "$b" | tr a-z A-Z)=$v"
     done
     [ "$("$NDS_BTN" swapab)" = on ] && export BANANADS_INPUT_A=b BANANADS_INPUT_B=a
     [ "$("$NDS_BTN" swapxy)" = on ] && export BANANADS_INPUT_X=y BANANADS_INPUT_Y=x
@@ -134,10 +137,14 @@ if [ -r /usr/libexec/banana/kv-env ]; then
     kv_export /data/banana/bananads.env BANANADS_ MELONDS_
 fi
 
-# Enforce multiplayer session settings (win over bananads.conf and bananads.env).
+# Enforce multiplayer session settings and jitter-tolerant ENet/MP timeouts (win over bananads.conf and bananads.env).
 export BANANADS_RESUME_ON_START=off
 export BANANADS_RESUME_ON_QUIT=off
 export BANANADS_WIFI_LAZY=$MP_LAZY
+export BANANADS_LAN_GRACE_MS=${BANANADS_LAN_GRACE_MS:-500}
+export BANANADS_LAN_HOST_GONE_MS=${BANANADS_LAN_HOST_GONE_MS:-8000}
+export BANANADS_LAN_ENET_TIMEOUT_MIN_MS=${BANANADS_LAN_ENET_TIMEOUT_MIN_MS:-15000}
+export BANANADS_LAN_ENET_TIMEOUT_MAX_MS=${BANANADS_LAN_ENET_TIMEOUT_MAX_MS:-30000}
 [ -n "$MP_LOCAL" ] && export BANANADS_WIFI_LOCAL=$MP_LOCAL
 [ -n "$MP_PLAYERS" ] && export BANANADS_WIFI_LOCAL_PLAYERS=$MP_PLAYERS
 [ -n "$MP_RETRY" ] && export BANANADS_WIFI_LOCAL_JOIN_RETRY_S=$MP_RETRY
@@ -157,6 +164,6 @@ if [ "$ROM" != @firmware ]; then
     fi
 fi
 
-echo "run-nds-mp: $ROM on $EMU (wifi.local=${BANANADS_WIFI_LOCAL:-default} players=${BANANADS_WIFI_LOCAL_PLAYERS:-default} boot=${BANANADS_BOOT:-game})" >&2
+echo "run-nds-mp: $ROM on $EMU (wifi.local=${BANANADS_WIFI_LOCAL:-default} players=${BANANADS_WIFI_LOCAL_PLAYERS:-default} boot=${BANANADS_BOOT:-game} grace=${BANANADS_LAN_GRACE_MS}ms)" >&2
 cd "$D" || exit 1
 exec "$EMU" "$ROM"

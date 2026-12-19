@@ -1,0 +1,346 @@
+#!/bin/sh
+# Routerless Car Hotspot mode for DS Multiplayer: hostapd (2.4 GHz WPA2 AP + WMM) + BusyBox udhcpd.
+# Works with side-loaded binaries in /data/banana/mp/bin/ (Track A) or native rootfs binaries (Track B).
+# Logs hostapd, udhcpd, wpa_supplicant, and udhcpc output to /data/banana/logs/mp-hotspot.log.
+# On any host-up or join-up failure, automatically rolls back and restores normal BananaOS Wi-Fi.
+#   mp-hotspot available          check if hostapd + udhcpd are present (exit 0 ok, 1 missing)
+#   mp-hotspot host-up            bring up AP "BananaDS-MP" on wlan0 (10.42.0.1/24) + udhcpd
+#   mp-hotspot join-up            connect wlan0 station to "BananaDS-MP" (8-10 s max, without altering wifi.conf)
+#   mp-hotspot down               tear down hotspot/join and restore normal BananaOS Wi-Fi if it was on
+#   mp-hotspot status             print: off | host 10.42.0.1 BananaDS-MP | join <ip> 10.42.0.1 BananaDS-MP
+
+STATE_DIR=/run/banana/mp-hotspot
+STATE=$STATE_DIR/state
+LOG_DIR=/data/banana/logs
+LOG=$LOG_DIR/mp-hotspot.log
+AP_SSID=${MP_HOTSPOT_SSID:-BananaDS-MP}
+AP_PSK=${MP_HOTSPOT_PSK:-bananads}
+AP_CHAN=${MP_HOTSPOT_CHAN:-6}
+AP_IP=10.42.0.1
+CTRL=/run/wpa_supplicant
+
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG=/tmp/mp-hotspot.log
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')" "$*" >>"$LOG" 2>/dev/null || :
+}
+
+find_bin() {
+    for d in /data/banana/mp/bin /usr/sbin /sbin /usr/bin /bin; do
+        if [ -f "$d/$1" ]; then
+            [ -x "$d/$1" ] || chmod a+x "$d/$1" 2>/dev/null
+            [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }
+        fi
+    done
+    return 1
+}
+
+find_udhcpd() {
+    b=$(find_bin udhcpd) && { echo "$b"; return 0; }
+    if [ -f /data/banana/mp/bin/busybox-udhcpd ]; then
+        [ -x /data/banana/mp/bin/busybox-udhcpd ] || chmod a+x /data/banana/mp/bin/busybox-udhcpd 2>/dev/null
+        [ -x /data/banana/mp/bin/busybox-udhcpd ] && { echo "/data/banana/mp/bin/busybox-udhcpd udhcpd"; return 0; }
+    fi
+    if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx udhcpd; then
+        echo "busybox udhcpd"
+        return 0
+    fi
+    return 1
+}
+
+pid_alive() {
+    [ -f "$1" ] || return 1
+    p=$(cat "$1" 2>/dev/null)
+    [ -n "$p" ] && [ -d "/proc/$p" ]
+}
+
+stop_pid() {
+    [ -f "$1" ] || return 0
+    p=$(cat "$1" 2>/dev/null)
+    if [ -n "$p" ] && [ -d "/proc/$p" ]; then
+        kill "$p" 2>/dev/null
+        for _ in 1 2 3 4 5; do [ -d "/proc/$p" ] || break; sleep 0.1; done
+        [ -d "/proc/$p" ] && kill -9 "$p" 2>/dev/null
+    fi
+    rm -f "$1"
+}
+
+stop_daemons() {
+    stop_pid "$STATE_DIR/udhcpd.pid"
+    stop_pid "$STATE_DIR/hostapd.pid"
+    stop_pid "$STATE_DIR/wpa.pid"
+    stop_pid "$STATE_DIR/udhcpc.pid"
+    rm -f "$CTRL/wlan0" 2>/dev/null
+}
+
+wlan_ip() {
+    ip -4 -o addr show dev wlan0 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}'
+}
+
+ensure_wlan0() {
+    [ -d /sys/class/net/wlan0 ] || modprobe rtw88_8821cs 2>/dev/null || :
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -d /sys/class/net/wlan0 ] && return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+should_restore_wifi() {
+    if [ -f /run/banana/wpa.pid ]; then
+        echo 1
+        return
+    fi
+    if [ -f /data/banana/wifi.conf ] && ! grep -q '^ *wifi *= *off' /data/banana/settings.conf 2>/dev/null; then
+        echo 1
+        return
+    fi
+    echo 0
+}
+
+do_down() {
+    restore=${1:-0}
+    log "mp-hotspot: tearing down (restore_wifi=$restore)"
+    stop_daemons
+    ip route del 255.255.255.255 dev wlan0 2>/dev/null || :
+    ip addr flush dev wlan0 2>/dev/null || :
+    rm -rf "$STATE_DIR"
+    if [ "$restore" = 1 ] && [ -x /usr/libexec/banana/wifi ]; then
+        log "mp-hotspot: restoring normal BananaOS Wi-Fi"
+        /usr/libexec/banana/wifi up </dev/null >>"$LOG" 2>&1 &
+    fi
+}
+
+fail_rollback() {
+    rc=$1
+    msg=$2
+    log "mp-hotspot: ERROR (rc=$rc): $msg"
+    echo "mp-hotspot: $msg" >&2
+    do_down "${WAS_WIFI:-0}"
+    exit "$rc"
+}
+
+case "${1:-}" in
+available)
+    H=$(find_bin hostapd || true)
+    U=$(find_udhcpd || true)
+    if [ -n "$H" ] && [ -n "$U" ]; then
+        echo "ok"
+        exit 0
+    fi
+    miss=""
+    [ -n "$H" ] || miss="hostapd"
+    [ -n "$U" ] || miss="${miss:+$miss, }udhcpd"
+    echo "missing: $miss" >&2
+    exit 1
+    ;;
+
+host-up)
+    HOSTAPD=$(find_bin hostapd) || { echo "mp-hotspot: hostapd not found (expected /data/banana/mp/bin/hostapd or /usr/sbin/hostapd)" >&2; exit 2; }
+    UDHCPD=$(find_udhcpd) || { echo "mp-hotspot: udhcpd not found (expected /data/banana/mp/bin/udhcpd or busybox udhcpd)" >&2; exit 2; }
+    IW=$(find_bin iw || true)
+
+    mkdir -p "$STATE_DIR"
+    WAS_WIFI=$(sed -n 's/^was_wifi=//p' "$STATE" 2>/dev/null | head -n 1)
+    [ -n "$WAS_WIFI" ] || WAS_WIFI=$(should_restore_wifi)
+
+    log "=== mp-hotspot host-up (ssid=$AP_SSID chan=$AP_CHAN ip=$AP_IP was_wifi=$WAS_WIFI hostapd=$HOSTAPD udhcpd=$UDHCPD) ==="
+
+    # Tear down normal Wi-Fi before starting AP (banana/wifi down manages wifi.lock internally).
+    stop_daemons
+    [ -x /usr/libexec/banana/wifi ] && /usr/libexec/banana/wifi down </dev/null >>"$LOG" 2>&1 || :
+
+    ensure_wlan0 || fail_rollback 3 "wlan0 interface not found"
+
+    ip link set wlan0 down 2>/dev/null || :
+    ip addr flush dev wlan0 2>/dev/null || :
+    ip link set wlan0 up || fail_rollback 3 "failed to bring wlan0 up"
+    ip addr add "$AP_IP/24" dev wlan0 || fail_rollback 3 "failed to assign $AP_IP/24 on wlan0"
+    [ -n "$IW" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || :
+
+    cat > "$STATE_DIR/hostapd.conf" <<EOF
+interface=wlan0
+driver=nl80211
+ssid=$AP_SSID
+hw_mode=g
+channel=$AP_CHAN
+ieee80211n=1
+wmm_enabled=1
+ap_isolate=0
+ignore_broadcast_ssid=0
+auth_algs=1
+wpa=2
+wpa_passphrase=$AP_PSK
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF
+
+    # Start hostapd in foreground (backgrounded by shell, detached from popen stdio) so all logs go to $LOG.
+    log_mark=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+    "$HOSTAPD" "$STATE_DIR/hostapd.conf" </dev/null >>"$LOG" 2>&1 &
+    hpid=$!
+    echo "$hpid" > "$STATE_DIR/hostapd.pid"
+
+    ap_ready=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if [ ! -d "/proc/$hpid" ]; then
+            break
+        fi
+        if tail -n +"$((log_mark + 1))" "$LOG" 2>/dev/null | grep -q 'AP-ENABLED'; then
+            ap_ready=1
+            break
+        fi
+        sleep 0.2
+    done
+    if [ ! -d "/proc/$hpid" ]; then
+        last=$(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')
+        fail_rollback 4 "hostapd exited early ($last)"
+    fi
+    if [ "$ap_ready" != 1 ]; then
+        log "mp-hotspot: hostapd alive (pid $hpid) without AP-ENABLED yet; continuing"
+    fi
+
+    # Re-apply static IP & broadcast route after hostapd switches wlan0 to AP mode (required before udhcpd binds).
+    ip link set wlan0 up 2>/dev/null || :
+    ip addr replace "$AP_IP/24" dev wlan0 || fail_rollback 4 "failed to keep $AP_IP/24 on wlan0"
+    ip route replace 255.255.255.255 dev wlan0 2>/dev/null || :
+    [ -n "$IW" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || :
+
+    : > "$STATE_DIR/udhcpd.leases"
+    cat > "$STATE_DIR/udhcpd.conf" <<EOF
+start 10.42.0.10
+end 10.42.0.50
+interface wlan0
+max_leases 16
+lease_file $STATE_DIR/udhcpd.leases
+opt subnet 255.255.255.0
+opt router $AP_IP
+opt lease 86400
+EOF
+
+    # Start udhcpd with -f (foreground, backgrounded by shell, detached from popen stdio) and -a 200 (200 ms ARP check
+    # instead of 2000 ms default so Guest DHCP leases complete in ~0.3 s); all output logs to $LOG.
+    # shellcheck disable=SC2086
+    $UDHCPD -f -a 200 "$STATE_DIR/udhcpd.conf" </dev/null >>"$LOG" 2>&1 &
+    upid=$!
+    echo "$upid" > "$STATE_DIR/udhcpd.pid"
+
+    sleep 0.4
+    if [ ! -d "/proc/$upid" ]; then
+        last=$(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')
+        fail_rollback 5 "udhcpd failed to start ($last)"
+    fi
+
+    cat > "$STATE" <<EOF
+role=host
+ip=$AP_IP
+ssid=$AP_SSID
+was_wifi=$WAS_WIFI
+EOF
+    log "mp-hotspot: host-up ready on $AP_IP (hostapd=$hpid udhcpd=$upid)"
+    echo "$AP_IP"
+    exit 0
+    ;;
+
+join-up)
+    IW=$(find_bin iw || true)
+    mkdir -p "$STATE_DIR"
+    WAS_WIFI=$(sed -n 's/^was_wifi=//p' "$STATE" 2>/dev/null | head -n 1)
+    [ -n "$WAS_WIFI" ] || WAS_WIFI=$(should_restore_wifi)
+
+    # Compute exact 2.4 GHz channel frequency (ch 6 -> 2437 MHz) so wpa_supplicant scans one channel (~0.3 s).
+    AP_FREQ=$((2407 + AP_CHAN * 5))
+    log "=== mp-hotspot join-up (ssid=$AP_SSID chan=$AP_CHAN freq=$AP_FREQ was_wifi=$WAS_WIFI) ==="
+
+    stop_daemons
+    [ -x /usr/libexec/banana/wifi ] && /usr/libexec/banana/wifi down </dev/null >>"$LOG" 2>&1 || :
+
+    ensure_wlan0 || fail_rollback 3 "wlan0 interface not found"
+
+    ip link set wlan0 up || fail_rollback 3 "failed to bring wlan0 up"
+    ip addr flush dev wlan0 2>/dev/null || :
+
+    cat > "$STATE_DIR/wpa-join.conf" <<EOF
+ctrl_interface=$CTRL
+update_config=0
+network={
+    ssid="$AP_SSID"
+    psk="$AP_PSK"
+    key_mgmt=WPA-PSK
+    scan_ssid=1
+    scan_freq=$AP_FREQ
+}
+EOF
+
+    wpa_supplicant -B -i wlan0 -c "$STATE_DIR/wpa-join.conf" -P "$STATE_DIR/wpa.pid" </dev/null >>"$LOG" 2>&1 || \
+        fail_rollback 4 "wpa_supplicant failed to start"
+
+    # Short 6 s association timeout (12 x 0.5 s) so banana-ui never freezes if Host isn't up yet.
+    joined=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        st=$(wpa_cli -p "$CTRL" -i wlan0 status 2>/dev/null)
+        if echo "$st" | grep -qx 'wpa_state=COMPLETED'; then
+            joined=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$joined" != 1 ]; then
+        fail_rollback 5 "Hotspot '$AP_SSID' not found (start Host first)"
+    fi
+
+    # Short 3 s DHCP timeout (3 tries x 1 s) -> total join-up worst-case <= 9 s.
+    udhcpc -n -q -t 3 -T 1 -i wlan0 -p "$STATE_DIR/udhcpc.pid" -s /usr/share/udhcpc/default.script </dev/null >>"$LOG" 2>&1 || \
+        fail_rollback 6 "Connected to '$AP_SSID' but DHCP lease timed out"
+
+    MY_IP=$(wlan_ip)
+    [ -n "$MY_IP" ] || fail_rollback 6 "No IPv4 address assigned on wlan0"
+
+    ip route replace 255.255.255.255 dev wlan0 2>/dev/null || :
+    [ -n "$IW" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || :
+
+    cat > "$STATE" <<EOF
+role=join
+ip=$MY_IP
+host_ip=$AP_IP
+ssid=$AP_SSID
+was_wifi=$WAS_WIFI
+EOF
+    log "mp-hotspot: join-up ready on $MY_IP (host=$AP_IP)"
+    echo "$MY_IP"
+    exit 0
+    ;;
+
+down)
+    WAS_WIFI=$(sed -n 's/^was_wifi=//p' "$STATE" 2>/dev/null | head -n 1)
+    [ -n "$WAS_WIFI" ] || WAS_WIFI=$(should_restore_wifi)
+    do_down "$WAS_WIFI"
+    exit 0
+    ;;
+
+status)
+    if [ ! -f "$STATE" ]; then
+        echo "off"
+        exit 0
+    fi
+    role=$(sed -n 's/^role=//p' "$STATE" | head -n 1)
+    ip=$(sed -n 's/^ip=//p' "$STATE" | head -n 1)
+    ssid=$(sed -n 's/^ssid=//p' "$STATE" | head -n 1)
+    if [ "$role" = host ] && pid_alive "$STATE_DIR/hostapd.pid" && pid_alive "$STATE_DIR/udhcpd.pid"; then
+        echo "host ${ip:-$AP_IP} ${ssid:-$AP_SSID}"
+        exit 0
+    elif [ "$role" = join ] && pid_alive "$STATE_DIR/wpa.pid"; then
+        cur=$(wlan_ip)
+        [ -n "$cur" ] && ip=$cur
+        echo "join ${ip:-?} $AP_IP ${ssid:-$AP_SSID}"
+        exit 0
+    fi
+    echo "off"
+    exit 0
+    ;;
+
+*)
+    echo "usage: mp-hotspot available|host-up|join-up|down|status" >&2
+    exit 2
+    ;;
+esac

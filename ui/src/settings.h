@@ -469,19 +469,25 @@ namespace banana
 		Result pressGame(Key k);
 		Result touchGame(float cx, float cy);
 		void renderGame();
-		// ---- DS Multiplayer page (settings_mp.cpp): Host Multi-Card, Host Download Play, Join Multi-Card, Join Download Play
+		// ---- DS Multiplayer page (settings_mp.cpp): Wi-Fi LAN, Car Hotspot, USB-C Direct; Multi-Card & Download Play
 		int mpRow = 0;
+		int mpTop = 0;			// first visible row on bottom screen (5 visible)
+		int mpTransport = 0;	// 0 Wi-Fi LAN, 1 Car Hotspot (hostapd+udhcpd), 2 USB-C Direct (g_ether/cdc_ether)
 		int mpPlayersIdx = 2;	// index into { 2, 3, 4, 8 } -> default 4
 		int mpMcIpIdx = 0;		// Join Multi-Card picker: 0..recent.size()-1 recent IPs, recent.size() "Enter IP..."
 		int mpDlpIpIdx = 0;		// Join Download Play picker: 0 "Auto find", 1..recent.size() recent IPs, recent.size()+1 "Enter IP..."
 		bool mpPendingDlp = false;	// ENTRY_MP_IP target: false Join Multi-Card, true Join Download Play (@firmware)
 		bool mpBiosWarn = false;	// modal warning when bios7.bin / bios9.bin / firmware.bin are missing
-		std::string mpIp;			// local IPv4 address (wlan0 preferred, else first non-lo UP interface)
+		bool mpHotspotAvail = false;	// hostapd + udhcpd available (side-loaded or rootfs)
+		bool mpUsbFull = false;		// kernel supports g_ether / configfs ECM (USB Guest)
+		std::string mpIp;			// local IPv4 address (wlan0 preferred, else usb0 / first non-lo UP interface)
+		std::string mpHotspotState;	// "off" | "host 10.42.0.1 BananaDS-MP" | "join <ip> 10.42.0.1 BananaDS-MP"
+		std::string mpUsbState;		// "off" | "host 10.42.1.1 <if>" | "guest 10.42.1.2 10.42.1.1 <if>"
 		std::string mpBiosMissing;	// missing/invalid BIOS/firmware filenames in /data/bios (empty when all 3 valid)
 		std::vector<std::string> mpRecentIps;
 		void openMultiplayer();
 		void mpRefresh();
-		Result mpStartSession(const std::string& wifiLocal, bool firmwareBoot);
+		Result mpStartSession(const std::string& wifiLocal, bool firmwareBoot, bool skipNetCheck = false);
 		Result finishMpIpEntry();
 		Result pressMultiplayer(Key k);
 		Result touchMultiplayer(float cx, float cy);
