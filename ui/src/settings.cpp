@@ -2038,6 +2038,7 @@ namespace banana
 		if (page == BLUETOOTH) return pressBluetooth(k);
 		if (page == KEYBOARD) return pressKeyboard(k);
 		if (page == GAME) return pressGame(k);
+		if (page == MULTIPLAYER) return pressMultiplayer(k);
 		if (page == ACHIEVEMENTS) return pressAch(k);
 		if (page == ARTPICK) return pressArt(k);
 		if (page == COLORS) return pressColors(k);
@@ -2293,6 +2294,7 @@ namespace banana
 		if (page == BLUETOOTH) return touchBluetooth(cx, cy);
 		if (page == KEYBOARD) return touchKeyboard(cx, cy);
 		if (page == GAME) return touchGame(cx, cy);
+		if (page == MULTIPLAYER) return touchMultiplayer(cx, cy);
 		if (page == ACHIEVEMENTS) return touchAch(cx, cy);
 		if (page == ARTPICK) return touchArt(cx, cy);
 		if (page == COLORS) return touchColors(cx, cy);
@@ -3316,6 +3318,7 @@ namespace banana
 		if (page == BLUETOOTH) { renderBluetooth(); return; }
 		if (page == KEYBOARD) { renderKeyboard(); return; }
 		if (page == GAME) { renderGame(); return; }
+		if (page == MULTIPLAYER) { renderMultiplayer(); return; }
 		if (page == ACHIEVEMENTS) { renderAch(); return; }
 		if (page == ARTPICK) { renderArt(); return; }
 		if (page == COLORS) { renderColors(); return; }
@@ -7239,7 +7242,7 @@ namespace banana
 		pgSystem = system;
 		gameKey = key; gameName = name; gameSort = sort;
 		pgRows.clear();
-		if (nds) pgRows = { PG_EMU, PG_SHADER, PG_RES, PG_3D, PG_MIC, PG_TIMING, PG_CPU };
+		if (nds) pgRows = { PG_EMU, PG_MP, PG_SHADER, PG_RES, PG_3D, PG_MIC, PG_TIMING, PG_CPU };
 		pg3d = pgMic = pgRes = pgTiming = pgCpu = 0;
 		{
 			std::string v = perGame("nds-per-game-3d.conf", romName), m = perGame("nds-per-game-mic.conf", romName);
@@ -7500,6 +7503,7 @@ namespace banana
 				return DELETED;
 			}
 			if (k == Key::START && row == PG_DELETE) return NONE;	// (START is Done, never a delete)
+			if (k == Key::A && row == PG_MP) { openMultiplayer(); return MOVED; }
 			if (k == Key::A && row == PG_ACH) { openAch(); return MOVED; }
 			if (k == Key::A && row == PG_GUIDE)
 			{
@@ -7531,7 +7535,7 @@ namespace banana
 			float ry = 82 + (r - pgTop) * 64;
 			if (downY < ry || downY > ry + 56) continue;
 			if (r != pgRow) { pgRow = r; return MOVED; }
-			if (pgRows[r] == PG_NAME || pgRows[r] == PG_SORT || pgRows[r] == PG_ART || pgRows[r] == PG_DELETE || pgRows[r] == PG_ACH || pgRows[r] == PG_GUIDE) return pressGame(Key::A);	// a tap again: the keyboard (Delete: its two steps; Achievements, Guide: its page)
+			if (pgRows[r] == PG_MP || pgRows[r] == PG_NAME || pgRows[r] == PG_SORT || pgRows[r] == PG_ART || pgRows[r] == PG_DELETE || pgRows[r] == PG_ACH || pgRows[r] == PG_GUIDE) return pressGame(Key::A);	// a tap again: the keyboard (Delete: its two steps; Multiplayer, Achievements, Guide: its page)
 			return pressGame(downX < 320 ? Key::LEFT : Key::RIGHT);	// the value's left or right half steps it
 		}
 		return NONE;
@@ -7550,6 +7554,9 @@ namespace banana
 				: row == PG_EMU
 				? "SuperDrastic: DraStic onto both panels, the fastest. BananaDS: Banana's own emulator (melonDS's core), the most "
 				  "accurate. The choice is for this game only; the others follow Settings > Nintendo DS > Emulator."
+				: row == PG_MP
+				? "Play local wireless DS multiplayer over Wi-Fi (Multi-Card or DS Download Play) using pixelado-core-bananads. "
+				  "Host shows this handheld's local IP; Join connects to a host's IP. Works with both TF1 and SD2 ROMs."
 				: row == PG_SHADER ? (plus ? joinTr(GAME_SHADER_HELP, PLUS_SHADER_NOTE) : std::string(GAME_SHADER_HELP))
 				: row == PG_3D ? "SuperDrastic (DraStic) only. On draws the DS's 3D beside the game, the faster way; Off draws it in step with "
 				  "the game, for a game whose 3D shows on the wrong screen or a frame late (the Dragon Quest games). The others follow "
@@ -7626,11 +7633,11 @@ namespace banana
 		const int n = (int)pgRows.size();
 		const PgRow row = n ? pgRows[std::min(pgRow, n - 1)] : PG_NAME;
 		const std::string nameValue = gameName.empty() ? "As scraped" : gameName, sortValue = gameSort.empty() ? "By its name" : gameSort;
-		auto label = [&](PgRow r) -> std::string { if (r >= PG_RA && r - PG_RA < (int)pgRa.size()) return pgRa[r - PG_RA].label; return r == PG_EMU || r == PG_GBA ? "Emulator" : r == PG_SHADER ? "Shader" : r == PG_3D ? "Threaded 3D" : r == PG_RES ? "3D resolution" : r == PG_MIC ? "Microphone" : r == PG_TIMING ? "Timing" : r == PG_CPU ? "DS CPU speed"
+		auto label = [&](PgRow r) -> std::string { if (r >= PG_RA && r - PG_RA < (int)pgRa.size()) return pgRa[r - PG_RA].label; return r == PG_EMU || r == PG_GBA ? "Emulator" : r == PG_MP ? "Multiplayer" : r == PG_SHADER ? "Shader" : r == PG_3D ? "Threaded 3D" : r == PG_RES ? "3D resolution" : r == PG_MIC ? "Microphone" : r == PG_TIMING ? "Timing" : r == PG_CPU ? "DS CPU speed"
 			: r == PG_NAME ? "Name" : r == PG_SORT ? "Sort title" : r == PG_DELETE ? "Delete game..." : r == PG_SYNC ? "Save sync" : r == PG_ACH ? "Achievements" : r == PG_GUIDE ? "Guide"
 			: r == PG_ART_TOP ? "Box art, top screen" : r == PG_ART_BOTTOM ? "Box art, bottom screen" : "Box art"; };
 		auto artValue = [&](int at, const std::string& of) { return at ? lang::tr(GAME_ART_NAMES[at]) : lang::tr("System") + ": " + lang::tr(of); };
-		auto value = [&](PgRow r) -> std::string { if (r >= PG_RA && r - PG_RA < (int)pgRa.size()) return pgRa[r - PG_RA].names[pgRa[r - PG_RA].at]; return r == PG_GBA ? gbaValue : r == PG_EMU ? emuValue : r == PG_SHADER ? shValue : r == PG_3D ? v3d : r == PG_RES ? vres : r == PG_MIC ? vmic : r == PG_TIMING ? vtiming : r == PG_CPU ? vcpu
+		auto value = [&](PgRow r) -> std::string { if (r >= PG_RA && r - PG_RA < (int)pgRa.size()) return pgRa[r - PG_RA].names[pgRa[r - PG_RA].at]; return r == PG_GBA ? gbaValue : r == PG_EMU ? emuValue : r == PG_MP ? std::string("Host or join") : r == PG_SHADER ? shValue : r == PG_3D ? v3d : r == PG_RES ? vres : r == PG_MIC ? vmic : r == PG_TIMING ? vtiming : r == PG_CPU ? vcpu
 			: r == PG_NAME ? nameValue : r == PG_SORT ? sortValue : r == PG_SYNC ? std::string(pgLocal ? "Off: saves stay here" : "On") : r == PG_ACH ? pgAchValue : r == PG_GUIDE ? pgGuide.substr(pgGuide.rfind('/') + 1)
 			: r == PG_ART_TOP ? artValue(pgArtTop, pgArtTopOf) : r == PG_ART_BOTTOM ? artValue(pgArtBottom, pgArtBottomOf)
 			: r == PG_DELETE ? std::string(pgDelArmed ? (pgDelAll ? "A again: the game, saves and art" : "A again: the game (saves kept)") : pgDelAll ? "With its saves, states and art" : "Keep its saves and art")
@@ -7640,7 +7647,7 @@ namespace banana
 		box("screen", false, 0, 0, 640, 480);
 		box("hero", false, 18, 20, 604, 436);
 		icon(pgNds ? "nds" : "gamepad", 50, HEAD_ICON_Y, 3);
-		text(row >= PG_RA && row - PG_RA < (int)pgRa.size() ? pgRa[row - PG_RA].head : row == PG_EMU || row == PG_GBA ? "This game's emulator" : row == PG_SHADER ? "This game's shader" : row == PG_3D ? "This game's 3D" : row == PG_RES ? "This game's 3D resolution" : row == PG_MIC ? "This game's microphone" : row == PG_TIMING ? "This game's timing" : row == PG_CPU ? "This game's DS CPU speed" : row == PG_NAME ? "This game's name" : row == PG_SORT ? "This game's sort title" : row == PG_DELETE ? "Delete this game" : row == PG_SYNC ? "This game's saves" : row == PG_ACH ? "This game's achievements" : row == PG_GUIDE ? "This game's guide" : row == PG_ART_TOP ? "This game's top screen cover" : row == PG_ART_BOTTOM ? "This game's bottom screen cover" : "This game's box art",
+		text(row >= PG_RA && row - PG_RA < (int)pgRa.size() ? pgRa[row - PG_RA].head : row == PG_EMU || row == PG_GBA ? "This game's emulator" : row == PG_MP ? "DS Multiplayer" : row == PG_SHADER ? "This game's shader" : row == PG_3D ? "This game's 3D" : row == PG_RES ? "This game's 3D resolution" : row == PG_MIC ? "This game's microphone" : row == PG_TIMING ? "This game's timing" : row == PG_CPU ? "This game's DS CPU speed" : row == PG_NAME ? "This game's name" : row == PG_SORT ? "This game's sort title" : row == PG_DELETE ? "Delete this game" : row == PG_SYNC ? "This game's saves" : row == PG_ACH ? "This game's achievements" : row == PG_GUIDE ? "This game's guide" : row == PG_ART_TOP ? "This game's top screen cover" : row == PG_ART_BOTTOM ? "This game's bottom screen cover" : "This game's box art",
 			true, 17, 170, HEAD_SECTION_Y, p.muted, true, 1.4f);
 		{ AsNamed named(*this); textFit(pgTitle, true, 30, 170, HEAD_LABEL_Y, 420, p.ink, true); }
 		textFit(value(row), true, 22, 170, HEAD_VALUE_Y, 420, row == PG_DELETE && pgDelArmed ? Color::hex(0xff8a96) : p.accent, true);
@@ -7666,7 +7673,7 @@ namespace banana
 			box(on ? "pick" : "slot", on, 18, y, 604, 56);
 			Color c = on ? p.onPick : p.muted;
 			float lw = text(label(pgRows[r]), true, 20, 38, y + 16, c);
-			bool typed = pgRows[r] == PG_NAME || pgRows[r] == PG_SORT || pgRows[r] == PG_ART || pgRows[r] == PG_ACH || pgRows[r] == PG_GUIDE || (pgRows[r] == PG_DELETE && pgDelArmed);
+			bool typed = pgRows[r] == PG_MP || pgRows[r] == PG_NAME || pgRows[r] == PG_SORT || pgRows[r] == PG_ART || pgRows[r] == PG_ACH || pgRows[r] == PG_GUIDE || (pgRows[r] == PG_DELETE && pgDelArmed);
 			// (the value no wider than the room the label leaves: a long one, "System: TwilightBoxart", ran into a long label)
 			const float room = (typed ? 586.0f : 556.0f - std::round(13 / 2.0f + 1) - 2) - (38 + lw + 16);
 			std::string v = fit(value(pgRows[r]), true, 19, std::max(60.0f, std::min(typed ? 400.0f : 380.0f, room)));
@@ -7678,7 +7685,7 @@ namespace banana
 		}
 		float bw = faceWidth("B", "Back");
 		face("B", "Back", 18, bw);
-		const char* act = row == PG_NAME || row == PG_SORT ? "Type" : row == PG_ART ? "Find" : row == PG_ACH ? "Show" : row == PG_GUIDE ? "Read" : row == PG_DELETE ? (pgDelArmed ? "Delete" : "Delete...") : "Done";
+		const char* act = row == PG_MP ? "Open" : row == PG_NAME || row == PG_SORT ? "Type" : row == PG_ART ? "Find" : row == PG_ACH ? "Show" : row == PG_GUIDE ? "Read" : row == PG_DELETE ? (pgDelArmed ? "Delete" : "Delete...") : "Done";
 		float aw = faceWidth("A", act);
 		face("A", act, 622 - aw, aw);
 		be->endScreen();
@@ -7691,9 +7698,9 @@ namespace banana
 		entryHelp.clear();
 		// (a name on the card: 255 characters on exFAT and FAT32, up to 3 bytes each; files::nameProblem says what it takes)
 		// (a server's address, a start folder, a password: up to 255)
-		entryMax = e == ENTRY_FOLDER || e == ENTRY_RENAME ? 765 : e == ENTRY_SERVER || e == ENTRY_HS_URL ? 255 : e == ENTRY_HS_PORT ? 5 : 63;
+		entryMax = e == ENTRY_FOLDER || e == ENTRY_RENAME ? 765 : e == ENTRY_SERVER || e == ENTRY_HS_URL ? 255 : e == ENTRY_MP_IP ? 15 : e == ENTRY_HS_PORT ? 5 : 63;
 		pw = start;
-		layer = 0; krow = 1; kcol = 0;
+		layer = 0; krow = e == ENTRY_MP_IP ? 0 : 1; kcol = 0;
 		message.clear();
 		page = KEYBOARD;
 	}
@@ -7999,6 +8006,8 @@ namespace banana
 			return finishBshareEntry();
 		case ENTRY_SERVER:
 			return finishServersEntry();
+		case ENTRY_MP_IP:
+			return finishMpIpEntry();
 		}
 		return NONE;
 	}

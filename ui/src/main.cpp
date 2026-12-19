@@ -3122,15 +3122,24 @@ int main(int argc, char** argv)
 		else settingsView.drawToast(t);	// (only while Settings is open: the account check's result)
 	};
 
+	// one-shot launcher override from Settings (DS Multiplayer: run-nds-mp + BANANADS_WIFI_* env vars)
+	Settings::LaunchOverride pendingLaunch;
+
 	// what a change on the settings screen means for the menu (called with uiLock held)
 	auto applySettings = [&](Settings::Result r)
 	{
 		switch (r)
 		{
 		case Settings::LAUNCH:
-			// Other systems > Open RetroArch: its entry on the Apps shelf, started as a game (the main loop: runGame)
+			// Other systems > Open RetroArch or DS Multiplayer: started as a game (the main loop: runGame)
 			sound.play("select");
-			if (!launchPath(lib, settingsView.launchPath)) logf("launch: %s isn't in the library", settingsView.launchPath.c_str());
+			pendingLaunch = std::move(settingsView.launchOverride);
+			settingsView.launchOverride.clear();
+			if (!launchPath(lib, settingsView.launchPath))
+			{
+				pendingLaunch.clear();
+				logf("launch: %s isn't in the library", settingsView.launchPath.c_str());
+			}
 			break;
 		case Settings::MOVED: sound.play("scroll"); break;
 		case Settings::LANGUAGE:
@@ -3644,16 +3653,25 @@ int main(int argc, char** argv)
 		}
 		const SystemDef& sd = lib.systemOf(game);
 		std::string rom = lib.gameAt(game).path;
+		Settings::LaunchOverride ov = std::move(pendingLaunch);
+		pendingLaunch.clear();
 		gameRomPath = rom;
 		gameSysId = sd.id;
 		// the system's run line, or the one its pick named for this game (the panels and the rest go by it);
 		// a Game Boy Advance game's own choice or companion override (gbaRunFor, #322) takes precedence over pick
 		std::string run;
-		bool gbaDecided = false;
-		if (sd.id == "gba")
-			run = gbaRunFor(settingsView, settings, o.data, "/etc/banana/systems.conf", rom, sd.run, sd.pick, &gbaDecided);
-		if (!gbaDecided)
-			run = pickRun(sd, rom);
+		if (ov.active())
+		{
+			run = ov.runCmd;
+		}
+		else
+		{
+			bool gbaDecided = false;
+			if (sd.id == "gba")
+				run = gbaRunFor(settingsView, settings, o.data, "/etc/banana/systems.conf", rom, sd.run, sd.pick, &gbaDecided);
+			if (!gbaDecided)
+				run = pickRun(sd, rom);
+		}
 		std::string cmd = replaceAll(replaceAll(run, "%ROM%", shellQuote(rom)), "%SYSTEM%", shellQuote(sd.id));
 		const double letGo = nowMs();
 		logf("starting %s: %s", sd.id.c_str(), cmd.c_str());
@@ -3795,7 +3813,7 @@ int main(int argc, char** argv)
 		auto ndsStop = std::make_shared<std::atomic<bool>>(false);	// (the game ended: ndsLoad stops waiting for an unpacked zip)
 		auto ndsHints = std::make_shared<nds::RamHints>();			// (ndsLoad's too: what the ROM tells the RAM reader)
 		uint8_t ndsHdr[0x200] = {};
-		const std::string ndsMode = !panel && sd.id == "nds" && disp.isOpen() ? getConfValue(o.data + "/settings.conf", "nds_companion", "off") : "off";
+		const std::string ndsMode = !panel && !ov.skipCompanion && sd.id == "nds" && disp.isOpen() ? getConfValue(o.data + "/settings.conf", "nds_companion", "off") : "off";
 		if (ndsMode == "test" || ndsMode == "on")
 		{
 			nds::Game g;
@@ -3906,6 +3924,7 @@ int main(int argc, char** argv)
 			setenv("BANANA_ROM", rom.c_str(), 1);
 			setenv("BANANA_SYSTEM", sd.id.c_str(), 1);
 			setenv("BANANA_RA_PROGRESS", PROGRESS, 1);
+			for (const auto& kv : ov.env) setenv(kv.first.c_str(), kv.second.c_str(), 1);
 			if (panel)
 			{
 				setenv("BANANA_DRM_LEASE_FD", std::to_string(leaseFd).c_str(), 1);
@@ -4046,6 +4065,7 @@ int main(int argc, char** argv)
 		input.open(o.touch, disp.width(), disp.height());
 		bottomIdle.setOwned(false, nowMs());	// the game session is over: the menu keeps the bottom screen awake
 		std::lock_guard<std::mutex> l(worker.uiLock);
+		if (!ov.firmwareBoot)
 		{
 			int achA = -1, achB = 0;
 			std::ifstream(PROGRESS) >> achA >> achB;
@@ -4063,13 +4083,13 @@ int main(int argc, char** argv)
 		gameEnded = nowMs();
 		// a DS game: its saves as it left them, told to nds-saves, which drops a resume state the next start finds over
 		// another save (one put there by hand since) instead of loading it
-		if (gamesync::gamePlayed(sd.id, rom)) logf("game end: nds-saves told");
+		if (!ov.firmwareBoot && gamesync::gamePlayed(sd.id, rom)) logf("game end: nds-saves told");
 		// Settings > Network > Home server > Auto sync: the game's save to the server now the game has let go of it
 		// (banana-sync reads the setting too, and does nothing unpaired; beside a sync copying games it takes its turn
 		// over the saves)
 		// (not when the game's end is a shutdown, bananad's own or Power off after sleeping: the handheld turns off
 		// now, which would cut the sync; the game's next start sends the save)
-		if (gamesync::syncsAfterGame(homesync("homesync_auto")) && !gamesync::shutdownAtGameEnd(o.data, "/run/banana"))
+		if (!ov.firmwareBoot && gamesync::syncsAfterGame(homesync("homesync_auto")) && !gamesync::shutdownAtGameEnd(o.data, "/run/banana"))
 		{
 			gameEnd.arm("/run/banana", gameTitle(lib, rom), nowMs());
 			if (gamesync::syncAfterGame(gamesync::syncTool(), rom, "/run/banana", gameEnd.file)) logf("game end: home server sync started");

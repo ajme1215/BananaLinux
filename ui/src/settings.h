@@ -180,8 +180,19 @@ namespace banana
 		// what the host has to do after an input (ACTED: a page did something that changes no setting, as Files' copy or
 		// rename: the select sound alone, not CHANGED's settings.conf read again and the menu's texts made again)
 		enum Result { NONE, MOVED, CHANGED, CLOSED, THEME, REBOOT, POWEROFF, SEARCH, TITLES, LANGUAGE, DELETED, SHELVES, ACTED, LAUNCH };
-		// LAUNCH: an entry of the library to start (launchPath: Other systems > Open RetroArch; the Settings already closed)
+		// LAUNCH: an entry of the library to start (launchPath: Other systems > Open RetroArch, or DS Multiplayer; the Settings already closed)
 		std::string launchPath;
+		// one-shot launcher override for LAUNCH (DS Multiplayer: run-nds-mp + BANANADS_WIFI_* env vars), cleared by main.cpp
+		struct LaunchOverride
+		{
+			std::string runCmd;
+			std::vector<std::pair<std::string, std::string>> env;
+			bool skipCompanion = false;
+			bool firmwareBoot = false;
+			bool active() const { return !runCmd.empty(); }
+			void clear() { runCmd.clear(); env.clear(); skipCompanion = false; firmwareBoot = false; }
+		};
+		LaunchOverride launchOverride;
 		static constexpr const char* RA_MENU_ENTRY = "/usr/share/banana/apps/retroarch/RetroArch.app";
 		// DELETED: the game page's Delete game removed the ROM (deletedFiles says what went): the library read again
 		// SELECT in the menu: the keyboard alone, for a search of the games; SEARCH when it is done, with the text in
@@ -291,7 +302,7 @@ namespace banana
 		std::vector<std::pair<std::string, std::string>> aboutFacts;
 
 		// the Wi-Fi pages: the networks around, and the keyboard for a password (settings-wifi.cpp)
-		enum Page { LIST, NETWORKS, KEYBOARD, UPDATES, SETUP, GAME, ARTPICK, COLORS, BLUETOOTH, THEMES, CREDITS, PICKGAMES, FILES, BSHARE, SERVERS, SPEAKEREQ, SAVES, HOMESRV, ACHIEVEMENTS, TEXT, PIN, KIDGAMES } page = LIST;
+		enum Page { LIST, NETWORKS, KEYBOARD, UPDATES, SETUP, GAME, ARTPICK, COLORS, BLUETOOTH, THEMES, CREDITS, PICKGAMES, FILES, BSHARE, SERVERS, SPEAKEREQ, SAVES, HOMESRV, ACHIEVEMENTS, TEXT, PIN, KIDGAMES, MULTIPLAYER } page = LIST;
 		// Home server > Choose games: the server's games (banana-sync games), a system at a time, ticked to sync
 		struct PickGame { std::string sys, key, title, failed; long long bytes = 0; bool on = false, there = false; };	// failed: why its download didn't come (Get games)
 		std::vector<PickGame> pickGames;
@@ -404,7 +415,7 @@ namespace banana
 		std::string pgTitle, pgRom;
 		int pgRow = 0, pgTop = 0, pgEmu = 0, pgShader = 0, pg3d = 0, pgMic = 0, pgRes = 0, pgTiming = 0, pgCpu = 0;	// (pg3d, pgMic, pgRes, pgTiming, pgCpu: 0 as in Settings)
 		bool pgNds = true;
-		enum PgRow { PG_EMU, PG_SHADER, PG_3D, PG_MIC, PG_NAME, PG_SORT, PG_ART, PG_DELETE, PG_RES, PG_TIMING, PG_CPU, PG_ACH, PG_GUIDE, PG_ART_TOP, PG_ART_BOTTOM, PG_GBA, PG_SYNC, PG_RA = 32 };
+		enum PgRow { PG_EMU, PG_MP, PG_SHADER, PG_3D, PG_MIC, PG_NAME, PG_SORT, PG_ART, PG_DELETE, PG_RES, PG_TIMING, PG_CPU, PG_ACH, PG_GUIDE, PG_ART_TOP, PG_ART_BOTTOM, PG_GBA, PG_SYNC, PG_RA = 32 };
 		int pgGba = 0;	// a Game Boy Advance game's own emulator (PG_GBA, with GBA DS on the card): 0 as the list, GBA_EMUS
 		// Save sync (paired with RomM): off keeps this game's saves on this handheld, its line "<system folder>/<ROM file
 		// name>" in banana/homesync-local.txt, which banana-sync reads
@@ -458,9 +469,26 @@ namespace banana
 		Result pressGame(Key k);
 		Result touchGame(float cx, float cy);
 		void renderGame();
+		// ---- DS Multiplayer page (settings_mp.cpp): Host Multi-Card, Host Download Play, Join Multi-Card, Join Download Play
+		int mpRow = 0;
+		int mpPlayersIdx = 2;	// index into { 2, 3, 4, 8 } -> default 4
+		int mpMcIpIdx = 0;		// Join Multi-Card picker: 0..recent.size()-1 recent IPs, recent.size() "Enter IP..."
+		int mpDlpIpIdx = 0;		// Join Download Play picker: 0 "Auto find", 1..recent.size() recent IPs, recent.size()+1 "Enter IP..."
+		bool mpPendingDlp = false;	// ENTRY_MP_IP target: false Join Multi-Card, true Join Download Play (@firmware)
+		bool mpBiosWarn = false;	// modal warning when bios7.bin / bios9.bin / firmware.bin are missing
+		std::string mpIp;			// local IPv4 address (wlan0 preferred, else first non-lo UP interface)
+		std::string mpBiosMissing;	// missing/invalid BIOS/firmware filenames in /data/bios (empty when all 3 valid)
+		std::vector<std::string> mpRecentIps;
+		void openMultiplayer();
+		void mpRefresh();
+		Result mpStartSession(const std::string& wifiLocal, bool firmwareBoot);
+		Result finishMpIpEntry();
+		Result pressMultiplayer(Key k);
+		Result touchMultiplayer(float cx, float cy);
+		void renderMultiplayer();
 		// the keyboard types a text for a purpose: a Wi-Fi password, or an account's name or password
 		// (banana/accounts.conf: RetroAchievements for DraStic and RetroArch, ScreenScraper for the scraper to come)
-		enum Entry { ENTRY_WIFI, ENTRY_RA_USER, ENTRY_RA_PASS, ENTRY_SS_USER, ENTRY_SS_PASS, ENTRY_IGDB_ID, ENTRY_IGDB_SECRET, ENTRY_SMB_USER, ENTRY_SMB_PASS, ENTRY_GAME_NAME, ENTRY_GAME_SORT, ENTRY_ART_SEARCH, ENTRY_DS_NAME, ENTRY_SEARCH, ENTRY_HS_ADDR, ENTRY_HS_CODE, ENTRY_HS_URL, ENTRY_HS_PORT, ENTRY_HS_NAME, ENTRY_HS_SLOT, ENTRY_BETA_PASS, ENTRY_GET_SEARCH, ENTRY_FOLDER, ENTRY_RENAME, ENTRY_BSHARE_PIN, ENTRY_BSHARE_MYPIN, ENTRY_SERVER } entry = ENTRY_WIFI;
+		enum Entry { ENTRY_WIFI, ENTRY_RA_USER, ENTRY_RA_PASS, ENTRY_SS_USER, ENTRY_SS_PASS, ENTRY_IGDB_ID, ENTRY_IGDB_SECRET, ENTRY_SMB_USER, ENTRY_SMB_PASS, ENTRY_GAME_NAME, ENTRY_GAME_SORT, ENTRY_ART_SEARCH, ENTRY_DS_NAME, ENTRY_SEARCH, ENTRY_HS_ADDR, ENTRY_HS_CODE, ENTRY_HS_URL, ENTRY_HS_PORT, ENTRY_HS_NAME, ENTRY_HS_SLOT, ENTRY_BETA_PASS, ENTRY_GET_SEARCH, ENTRY_FOLDER, ENTRY_RENAME, ENTRY_BSHARE_PIN, ENTRY_BSHARE_MYPIN, ENTRY_SERVER, ENTRY_MP_IP } entry = ENTRY_WIFI;
 		std::string entryTitle, entrySub;
 		std::string entryHelp;		// what the keyboard is for, when the purpose says it itself (Files' names, Bshare's PINs)
 		size_t entryMax = 63;		// the longest text (Wi-Fi's 63; a path or an address is longer)

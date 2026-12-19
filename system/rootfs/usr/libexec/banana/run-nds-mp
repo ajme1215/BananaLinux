@@ -1,0 +1,162 @@
+#!/bin/sh
+# Nintendo DS multiplayer: launches pixelado-core-bananads without touching stock run-bananads or /usr/bin/bananads.
+#   run-nds-mp <rom>
+# Environment variables passed by banana-ui (Settings > This game > Multiplayer):
+#   BANANADS_MP_BOOT=firmware      boot the DS menu (@firmware, DS Download Play client), ignoring $1
+#   BANANADS_WIFI_LOCAL            host | join:<ipv4> | join | auto | autojoin
+#   BANANADS_WIFI_LOCAL_PLAYERS    2..16 (host max players, default 4)
+#   BANANADS_WIFI_LOCAL_JOIN_RETRY_S  seconds to retry joining if the host isn't listening yet (default 30 for join)
+#   BANANADS_WIFI_LAZY             1 (default on for multiplayer FPS)
+
+D=/data/bananads
+L=/data/banana/logs/bananads-mp
+STATES=/data/states/pixelado-core-bananads
+mkdir -p "$D" "$L" /data/saves/nds "$STATES"
+
+# Resolve pixelado-core-bananads: BANANA partition first (/data/banana/mp), then read-only rootfs (/usr/bin),
+# then an existing Pixelado Party installation if present.
+EMU=${BANANADS_MP_EMU:-}
+if [ -z "$EMU" ]; then
+    for cand in \
+        /data/banana/mp/pixelado-core-bananads \
+        /usr/bin/pixelado-core-bananads \
+        /data/store/apps/pixelado-party/cores/ds/pixelado-core-bananads; do
+        if [ -f "$cand" ]; then
+            EMU=$cand
+            break
+        fi
+    done
+fi
+[ -n "$EMU" ] && { [ -x "$EMU" ] || chmod a+x "$EMU" 2>/dev/null; }
+if [ -z "$EMU" ] || [ ! -x "$EMU" ]; then
+    echo "run-nds-mp: pixelado-core-bananads not found (expected /data/banana/mp/pixelado-core-bananads or /usr/bin/pixelado-core-bananads)" >&2
+    exit 3
+fi
+
+# Preserve multiplayer session variables from the caller so bananads.env cannot override them.
+MP_BOOT=${BANANADS_MP_BOOT:-}
+MP_LOCAL=${BANANADS_WIFI_LOCAL:-}
+MP_PLAYERS=${BANANADS_WIFI_LOCAL_PLAYERS:-}
+MP_RETRY=${BANANADS_WIFI_LOCAL_JOIN_RETRY_S:-}
+MP_LAZY=${BANANADS_WIFI_LAZY:-1}
+
+# DS Download Play client: ignore $1 so a guest can launch @firmware from any DS game's X menu.
+if [ "$MP_BOOT" = firmware ] || [ "${1:-}" = @firmware ]; then
+    ROM=@firmware
+    MP_BOOT=firmware
+else
+    ROM=${1:-}
+    if [ -z "$ROM" ] || [ ! -f "$ROM" ]; then
+        echo "run-nds-mp: no game at '$ROM'" >&2
+        exit 2
+    fi
+fi
+
+# BananaOS DS emulator contract (mirrors run-bananads, with isolated states and logs).
+export BANANADS_TOP=${BANANA_TOP:-DSI-2}
+export BANANADS_TOUCH=${BANANA_TOUCH:-fe5e0000.i2c}
+export BANANADS_DATA=$D BANANADS_LOGDIR=$L
+export BANANADS_SAVES=/data/saves/nds BANANADS_STATES=$STATES BANANADS_BIOS=/data/bios
+export BANANADS_FRONTEND=kms BANANADS_SAVE_DIR=/data/saves/nds BANANADS_STATE_DIR=$STATES
+[ -f "$L/bananads.log" ] && mv -f "$L/bananads.log" "$L/bananads.1.log"
+export BANANADS_LOG_FILE=$L/bananads.log
+
+# Settings > Nintendo DS > Buttons (nds-buttons).
+NDS_BTN=${NDS_BUTTONS:-/usr/libexec/banana/nds-buttons}
+if [ -x "$NDS_BTN" ]; then
+    for b in l2 r2 l3 r3; do
+        export "BANANADS_INPUT_$(echo "$b" | tr a-z A-Z)=$("$NDS_BTN" get "$b")"
+    done
+    [ "$("$NDS_BTN" swapab)" = on ] && export BANANADS_INPUT_A=b BANANADS_INPUT_B=a
+    [ "$("$NDS_BTN" swapxy)" = on ] && export BANANADS_INPUT_X=y BANANADS_INPUT_Y=x
+fi
+
+C=$D/bananads.conf
+has() { grep -q "^ *$1 *=" "$C" 2>/dev/null; }
+if has mic.device; then
+    grep -q '^ *mic\.device *= *default *$' "$C" || sed -i 's|^ *mic\.device *=.*|mic.device = default|' "$C"
+else
+    echo "mic.device = default" >> "$C"
+fi
+
+export DSFLIP_SHADER_DIR=/usr/lib/superdrastic/shaders
+export MESA_SHADER_CACHE_DIR=$D/.cache
+
+# Per-game DS overrides apply to ROM launches (skipped when booting @firmware with empty cart slot).
+if [ "$ROM" != @firmware ]; then
+    if [ -x /usr/libexec/banana/nds-game-option ]; then
+        m=$(/usr/libexec/banana/nds-game-option nds-per-game-mic.conf "$ROM")
+        case $m in low) t=0.15 ;; medium) t=0.05 ;; high) t=0.02 ;; off) t=off ;; *) t= ;; esac
+        if [ "$t" = off ]; then
+            export BANANADS_MIC_SOURCE=none
+        elif [ -n "$t" ]; then
+            export BANANADS_MIC_SOURCE=device BANANADS_MIC_THRESHOLD=$t
+        fi
+
+        r=$(/usr/libexec/banana/nds-game-option nds-per-game-res.conf "$ROM")
+        case $r in 1|2|3|4) export BANANADS_RENDER_SCALE=$r ;; esac
+
+        t=$(/usr/libexec/banana/nds-game-option nds-per-game-timing.conf "$ROM")
+        case $t in
+        accurate) export BANANADS_CORE_SLICE=64 ;;
+        fast) export BANANADS_CORE_SLICE=auto ;;
+        dsi)
+            export BANANADS_CORE_SLICE=auto BANANADS_CORE_CARD_FAST=3
+            mhz=$(sed -n 's/^ *core\.arm9_mhz *= *\([0-9][0-9]*\).*/\1/p' "$C" 2>/dev/null | tail -n 1)
+            [ "${mhz:-0}" -ge 133 ] || export BANANADS_CORE_ARM9_MHZ=133
+            ;;
+        esac
+        cpu=$(/usr/libexec/banana/nds-game-option nds-per-game-cpu.conf "$ROM")
+        [ -z "$cpu" ] || export BANANADS_CORE_ARM9_MHZ=$cpu
+    fi
+    if [ -x /usr/libexec/banana/nds-game-shader ]; then
+        s=$(/usr/libexec/banana/nds-game-shader "$ROM")
+        if [ -n "$s" ]; then
+            export BANANADS_KMS_SHADER=$s
+        else
+            s=$(sed -n '/^ *kms.shader *= */{s///;h};${x;p}' "$C" 2>/dev/null)
+        fi
+        [ -n "$s" ] && [ -f "/data/banana/shaders/$s.frag" ] && export DSFLIP_SHADER_DIR=/data/banana/shaders
+    fi
+else
+    s=$(sed -n '/^ *kms.shader *= */{s///;h};${x;p}' "$C" 2>/dev/null)
+    [ -n "$s" ] && [ -f "/data/banana/shaders/$s.frag" ] && export DSFLIP_SHADER_DIR=/data/banana/shaders
+fi
+
+export BANANADS_RENDER_RENDERER=gengis
+
+# User's DS nickname from BananaOS Settings, fallback "Banana".
+grep -q '^ *firmware\.nickname *= *[^ ]' "$C" 2>/dev/null || export BANANADS_FIRMWARE_NICKNAME=${BANANADS_FIRMWARE_NICKNAME:-Banana}
+
+# User extra overrides from /data/banana/bananads.env (applied before multiplayer session locks).
+if [ -r /usr/libexec/banana/kv-env ]; then
+    . /usr/libexec/banana/kv-env
+    kv_export /data/banana/bananads.env BANANADS_ MELONDS_
+fi
+
+# Enforce multiplayer session settings (win over bananads.conf and bananads.env).
+export BANANADS_RESUME_ON_START=off
+export BANANADS_RESUME_ON_QUIT=off
+export BANANADS_WIFI_LAZY=$MP_LAZY
+[ -n "$MP_LOCAL" ] && export BANANADS_WIFI_LOCAL=$MP_LOCAL
+[ -n "$MP_PLAYERS" ] && export BANANADS_WIFI_LOCAL_PLAYERS=$MP_PLAYERS
+[ -n "$MP_RETRY" ] && export BANANADS_WIFI_LOCAL_JOIN_RETRY_S=$MP_RETRY
+if [ "$MP_BOOT" = firmware ]; then
+    export BANANADS_BOOT=firmware
+    export BANANADS_FIRMWARE_PROFILE=${BANANADS_FIRMWARE_PROFILE:-on}
+fi
+
+# Shared in-game saves and archive unpacking (ROM launches only; skipped for @firmware).
+if [ "$ROM" != @firmware ]; then
+    [ -x /usr/libexec/banana/nds-saves ] && /usr/libexec/banana/nds-saves "$ROM" --prefer sav
+    if [ -r /usr/libexec/banana/nds-unpack ]; then
+        . /usr/libexec/banana/nds-unpack
+        case "$ROM" in
+        *.zip|*.ZIP|*.7z|*.7Z) ROM=$(unpacked "$ROM" run-nds-mp) || exit 1 ;;
+        esac
+    fi
+fi
+
+echo "run-nds-mp: $ROM on $EMU (wifi.local=${BANANADS_WIFI_LOCAL:-default} players=${BANANADS_WIFI_LOCAL_PLAYERS:-default} boot=${BANANADS_BOOT:-game})" >&2
+cd "$D" || exit 1
+exec "$EMU" "$ROM"

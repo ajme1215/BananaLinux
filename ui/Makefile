@@ -19,6 +19,8 @@ SRC += src/settings_homesrv.cpp src/qr/qrcodegen.cpp src/get_list.cpp
 SRC += src/settings_servers.cpp src/nas.cpp src/sysfolders.cpp src/fetch/names.cpp src/fetch/jobfile.cpp src/fetch/servers.cpp
 # (the Achievements page: a game's list from RetroAchievements, the game identified with rcheevos' rhash)
 SRC += src/achievements.cpp src/settings_achievements.cpp
+# (DS Multiplayer page: Host/Join Multi-Card and DS Download Play over local Wi-Fi via pixelado-core-bananads)
+SRC += src/settings_mp.cpp
 PKGS = freetype2 libdrm zlib
 UI_FLAGS = -Isrc
 ifeq ($(ALSA),1)
