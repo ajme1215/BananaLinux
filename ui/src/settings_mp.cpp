@@ -63,6 +63,7 @@ namespace banana
 		static constexpr int USB_AUTO_TIMEOUT_S = 60;
 		static constexpr int HOTSPOT_HOST_TIMEOUT_S = 15;
 		static constexpr int HOTSPOT_JOIN_TIMEOUT_S = 60;
+		static constexpr int HOTSPOT_AUTO_TIMEOUT_S = 60;
 
 		double mpNowMs()
 		{
@@ -448,21 +449,21 @@ namespace banana
 			}
 		}
 
-		std::vector<MpRow> visibleRows(int transport, bool linkOn)
+		std::vector<MpRow> visibleRows(int transport, bool linkOn, bool hasBios)
 		{
 			std::vector<MpRow> rows;
 			rows.push_back(MP_TRANSPORT);
 			if (transport == TR_USB)
 			{
 				rows.push_back(MP_USB_AUTO);
-				rows.push_back(MP_USB_DLP);
+				if (hasBios) rows.push_back(MP_USB_DLP);
 			}
 			else
 			{
 				rows.push_back(MP_HOST_MC);
-				rows.push_back(MP_HOST_DLP);
+				if (hasBios) rows.push_back(MP_HOST_DLP);
 				rows.push_back(MP_JOIN_MC);
-				rows.push_back(MP_JOIN_DLP);
+				if (hasBios) rows.push_back(MP_JOIN_DLP);
 				rows.push_back(MP_PLAYERS);
 			}
 			if (linkOn) rows.push_back(MP_STOP_LINK);
@@ -472,7 +473,7 @@ namespace banana
 
 	struct Settings::MpWait
 	{
-		enum Mode { MODE_USB, MODE_HOTSPOT_HOST, MODE_HOTSPOT_JOIN };
+		enum Mode { MODE_USB, MODE_HOTSPOT_HOST, MODE_HOTSPOT_JOIN, MODE_HOTSPOT_AUTO };
 		enum State { CONNECTING, CONNECTED };
 		enum Role { ROLE_NONE, ROLE_HOST, ROLE_GUEST };
 		Mode mode = MODE_USB;
@@ -486,6 +487,7 @@ namespace banana
 		double connectedMs = 0;
 		double bHoldStartMs = 0;
 		double nextFrameMs = 0;
+		std::string hostIp = "10.42.0.1";
 		std::string helperPath;
 		std::atomic<pid_t> childPid{ 0 };
 		std::atomic<bool> jobDone{ false };
@@ -693,6 +695,117 @@ namespace banana
 		mpWait = std::move(w);
 	}
 
+	Settings::Result Settings::launchMpWirelessAuto()
+	{
+		mpPendingLaunch = false;
+		message.clear();
+		mpRefresh();
+		if (mpHotspotState.rfind("host ", 0) == 0)
+		{
+			mpLogLine("wireless auto fast-path: already active (" + mpHotspotState + ")");
+			return mpStartSession("host", false, true);
+		}
+		if (mpHotspotState.rfind("join ", 0) == 0 && mpHotspotState.rfind("join ?", 0) != 0)
+		{
+			mpLogLine("wireless auto fast-path: already active (" + mpHotspotState + ")");
+			return mpStartSession("join:10.42.0.1", false, true);
+		}
+		startMpHotspotAuto();
+		return MOVED;
+	}
+
+	Settings::Result Settings::launchMpWiredAuto()
+	{
+		mpPendingLaunch = false;
+		message.clear();
+		mpRefresh();
+		startMpUsbAuto(false);
+		return MOVED;
+	}
+
+	void Settings::startMpHotspotAuto()
+	{
+		mpLogLine("startMpHotspotAuto()");
+		// Strictly prevent duplicate spawns while a wait is already active.
+		if (mpWait)
+		{
+			mpLogLine("startMpHotspotAuto abort: mpWait already active");
+			return;
+		}
+		if (!hasCoreBinary())
+		{
+			mpLogLine("startMpHotspotAuto abort: pixelado-core-bananads not found");
+			message = "pixelado-core-bananads not found in /data/banana/mp/ or /usr/bin/.";
+			return;
+		}
+		if (!mpHotspotAvail)
+		{
+			mpLogLine("startMpHotspotAuto abort: !mpHotspotAvail");
+			message = "Wireless multiplayer needs hostapd + udhcpd in /usr/sbin or /data/banana/mp/bin/.";
+			return;
+		}
+		const std::string helper = findHelper("mp-hotspot");
+		if (helper.empty())
+		{
+			mpLogLine("startMpHotspotAuto abort: helper.empty()");
+			message = "mp-hotspot helper script not found.";
+			return;
+		}
+
+		// Clear any stale cancel flag before starting a fresh auto hotspot session.
+		unlink("/run/banana/mp-hotspot/cancel");
+		message.clear();
+
+		auto w = std::make_shared<MpWait>();
+		w->mode = MpWait::MODE_HOTSPOT_AUTO;
+		w->dlp = false;
+		w->timeoutSec = HOTSPOT_AUTO_TIMEOUT_S;
+		w->helperPath = helper;
+		w->startMs = mpNowMs();
+		w->nextFrameMs = w->startMs + 50.0;
+		w->progressText = "Looking for another handheld...";
+		MpWait* wp = w.get();
+		auto wake = wakeHost;
+		w->workerThread = std::thread([wp, wake]()
+		{
+			std::string out, err;
+			const std::string timeoutArg = std::to_string(wp->timeoutSec);
+			mpLogLine(std::string("mp-hotspot worker invoke: ") + wp->helperPath + " auto " + timeoutArg);
+			auto onLine = [wp, wake](const std::string& line)
+			{
+				if (line.rfind("PROGRESS:", 0) == 0)
+				{
+					std::string msg = trimStr(line.substr(9));
+					if (!msg.empty())
+					{
+						{
+							std::lock_guard<std::mutex> l(wp->mu);
+							wp->progressText = std::move(msg);
+						}
+						wp->progressDirty.store(true);
+						if (wake) wake();
+					}
+				}
+			};
+			int rc = spawnAndCapture(wp->helperPath, "auto", timeoutArg.c_str(), &wp->childPid, out, err, onLine);
+			if (rc != 0)
+			{
+				std::string summary = lastErrorLine(err);
+				if (summary.empty()) summary = firstNonEmptyLine(out);
+				mpLogLine("mp-hotspot worker failed: arg1=auto rc=" + std::to_string(rc) + (summary.empty() ? "" : " err=" + summary));
+			}
+			{
+				std::lock_guard<std::mutex> l(wp->mu);
+				wp->exitCode = rc;
+				wp->stdoutStr = std::move(out);
+				wp->stderrStr = std::move(err);
+			}
+			wp->jobDone.store(true);
+			if (wake) wake();
+		});
+		mpWait = std::move(w);
+	}
+
 	bool Settings::mpUpdate(double t)
 	{
 		if (!mpWait) return false;
@@ -721,6 +834,27 @@ namespace banana
 						if (first == "host" || first.rfind("host ", 0) == 0) role = MpWait::ROLE_HOST;
 						else if (first == "guest" || first.rfind("guest ", 0) == 0) role = MpWait::ROLE_GUEST;
 					}
+					else if (mode == MpWait::MODE_HOTSPOT_AUTO)
+					{
+						const std::string first = firstNonEmptyLine(out);
+						if (first == "host" || first.rfind("host ", 0) == 0)
+						{
+							role = MpWait::ROLE_HOST;
+						}
+						else if (first == "join" || first.rfind("join ", 0) == 0)
+						{
+							role = MpWait::ROLE_GUEST;
+							std::string parsedIp = "10.42.0.1";
+							if (first.size() > 5)
+							{
+								std::string rest = trimStr(first.substr(5));
+								size_t sp = rest.find_first_of(" \t");
+								std::string tok = (sp == std::string::npos) ? rest : rest.substr(0, sp);
+								if (validIpv4(tok)) parsedIp = tok;
+							}
+							mpWait->hostIp = parsedIp;
+						}
+					}
 					else if (mode == MpWait::MODE_HOTSPOT_HOST)
 						role = MpWait::ROLE_HOST;
 					else
@@ -736,8 +870,17 @@ namespace banana
 						return true;
 					}
 					mpWait.reset();
-					mpRefresh();
-					message = "Unexpected response from USB Cable helper.";
+					if (mode == MpWait::MODE_HOTSPOT_AUTO)
+					{
+						stopHotspotIfActive(mpHotspotState, "unexpected-auto-output");
+						mpRefresh();
+						message = "Unexpected response from wireless multiplayer helper.";
+					}
+					else
+					{
+						mpRefresh();
+						message = "Unexpected response from USB Cable helper.";
+					}
 					return true;
 				}
 
@@ -745,7 +888,7 @@ namespace banana
 				if (code == 0 && wasCancelling)
 				{
 					mpLogLine(std::string("cancel-race: worker exited 0 while cancelling (mode=")
-						+ (mode == MpWait::MODE_USB ? "usb" : mode == MpWait::MODE_HOTSPOT_HOST ? "hotspot-host" : "hotspot-join") + ")");
+						+ (mode == MpWait::MODE_USB ? "usb" : mode == MpWait::MODE_HOTSPOT_AUTO ? "hotspot-auto" : mode == MpWait::MODE_HOTSPOT_HOST ? "hotspot-host" : "hotspot-join") + ")");
 				}
 				mpWait.reset();
 				if (mode == MpWait::MODE_USB && code == 0 && wasCancelling)
@@ -759,7 +902,9 @@ namespace banana
 				}
 				mpRefresh();
 				if (wasCancel)
-					message = (mode == MpWait::MODE_USB) ? "USB Cable connection cancelled." : "Car Hotspot cancelled.";
+					message = (mode == MpWait::MODE_USB) ? "USB Cable connection cancelled."
+						: (mode == MpWait::MODE_HOTSPOT_AUTO) ? "Wireless multiplayer cancelled."
+						: "Car Hotspot cancelled.";
 				else if (mode == MpWait::MODE_USB && code == 4)
 					message = "No USB cable detected (timed out). Check Green -> OTG and Blue -> DC/USB, then try again.";
 				else
@@ -771,6 +916,8 @@ namespace banana
 						message = line;
 					else if (mode == MpWait::MODE_USB)
 						message = "USB Cable connection failed.";
+					else if (mode == MpWait::MODE_HOTSPOT_AUTO)
+						message = "Wireless multiplayer failed.";
 					else if (mode == MpWait::MODE_HOTSPOT_HOST)
 						message = "Failed to start Car Hotspot AP.";
 					else
@@ -814,6 +961,7 @@ namespace banana
 			const auto mode = mpWait->mode;
 			const auto role = mpWait->role;
 			const bool dlp = mpWait->dlp;
+			const std::string hostIp = mpWait->hostIp;
 			mpWait->launched = true;
 			mpWait.reset();
 			std::string wifiLocal;
@@ -822,6 +970,11 @@ namespace banana
 			{
 				wifiLocal = (role == MpWait::ROLE_HOST) ? "host" : "join:10.42.1.1";
 				firmwareBoot = (role == MpWait::ROLE_GUEST) && dlp;
+			}
+			else if (mode == MpWait::MODE_HOTSPOT_AUTO)
+			{
+				wifiLocal = (role == MpWait::ROLE_HOST) ? "host" : ("join:" + hostIp);
+				firmwareBoot = false;
 			}
 			else if (mode == MpWait::MODE_HOTSPOT_HOST)
 			{
@@ -894,7 +1047,7 @@ namespace banana
 		if (mpDlpIpIdx > (int)mpRecentIps.size() + 1) mpDlpIpIdx = 0;
 
 		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
-		const auto rows = visibleRows(mpTransport, linkOn);
+		const auto rows = visibleRows(mpTransport, linkOn, mpBiosMissing.empty());
 		const int nRows = (int)rows.size();
 		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
 		if (mpRow < mpTop) mpTop = mpRow;
@@ -1018,7 +1171,7 @@ namespace banana
 		}
 
 		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
-		const auto rows = visibleRows(mpTransport, linkOn);
+		const auto rows = visibleRows(mpTransport, linkOn, mpBiosMissing.empty());
 		const int nRows = (int)rows.size();
 		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
 		const MpRow curRow = rows[mpRow];
@@ -1125,7 +1278,7 @@ namespace banana
 			{
 				mpTransport = (mpTransport + d + TR_COUNT) % TR_COUNT;
 				mpIp = localIpv4(mpTransport == TR_USB);
-				clampScroll((int)visibleRows(mpTransport, linkOn).size());
+				clampScroll((int)visibleRows(mpTransport, linkOn, mpBiosMissing.empty()).size());
 				return MOVED;
 			}
 			if (curRow == MP_PLAYERS) { mpPlayersIdx = (mpPlayersIdx + d + MP_PLAYER_NUM) % MP_PLAYER_NUM; return MOVED; }
@@ -1151,7 +1304,7 @@ namespace banana
 			message.clear();
 			mpRefresh();
 			const bool linkNow = stateActive(mpHotspotState) || stateActive(mpUsbState);
-			const auto rowsNow = visibleRows(mpTransport, linkNow);
+			const auto rowsNow = visibleRows(mpTransport, linkNow, mpBiosMissing.empty());
 			if (mpRow >= (int)rowsNow.size()) mpRow = std::max(0, (int)rowsNow.size() - 1);
 			const MpRow rowNow = rowsNow[mpRow];
 
@@ -1159,7 +1312,7 @@ namespace banana
 			{
 				mpTransport = (mpTransport + 1) % TR_COUNT;
 				mpIp = localIpv4(mpTransport == TR_USB);
-				clampScroll((int)visibleRows(mpTransport, linkNow).size());
+				clampScroll((int)visibleRows(mpTransport, linkNow, mpBiosMissing.empty()).size());
 				return MOVED;
 			}
 			if (rowNow == MP_USB_AUTO)
@@ -1218,7 +1371,7 @@ namespace banana
 			return NONE;
 		}
 		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
-		const auto rows = visibleRows(mpTransport, linkOn);
+		const auto rows = visibleRows(mpTransport, linkOn, mpBiosMissing.empty());
 		const int nRows = (int)rows.size();
 		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
 		const MpRow curRow = rows[mpRow];
@@ -1273,6 +1426,7 @@ namespace banana
 		};
 
 		const bool isUsb = (mpWait->mode == MpWait::MODE_USB);
+		const bool isHotspotAuto = (mpWait->mode == MpWait::MODE_HOTSPOT_AUTO);
 		const bool isHotspotHost = (mpWait->mode == MpWait::MODE_HOTSPOT_HOST);
 		std::string progress;
 		if (!isUsb)
@@ -1290,6 +1444,8 @@ namespace banana
 			std::string tag;
 			if (isUsb)
 				tag = mpWait->dlp ? "USB DOWNLOAD PLAY" : "USB CABLE MULTIPLAYER";
+			else if (isHotspotAuto)
+				tag = "WIRELESS MULTIPLAYER";
 			else if (isHotspotHost)
 				tag = mpWait->dlp ? "CAR HOTSPOT \xe2\x80\x94 HOST (DLP)" : "CAR HOTSPOT \xe2\x80\x94 HOST";
 			else
@@ -1341,6 +1497,12 @@ namespace banana
 					? "Connected as Player 1 (Host) \xe2\x80\x94 Launching..."
 					: "Connected as Player 2 (Guest) \xe2\x80\x94 Launching...";
 			}
+			else if (isHotspotAuto)
+			{
+				connText = (mpWait->role == MpWait::ROLE_HOST)
+					? "Wireless Room Ready (Host) \xe2\x80\x94 Launching..."
+					: "Joined Wireless Room (Guest) \xe2\x80\x94 Launching...";
+			}
 			else if (isHotspotHost)
 				connText = "Hotspot Ready (Host) \xe2\x80\x94 Launching...";
 			else
@@ -1376,11 +1538,15 @@ namespace banana
 		}
 		else
 		{
-			const std::string heading = isHotspotHost ? "Starting Car Hotspot..." : "Joining Car Hotspot...";
+			const std::string heading = isHotspotAuto ? "Connecting Wirelessly..."
+				: isHotspotHost ? "Starting Car Hotspot..."
+				: "Joining Car Hotspot...";
 			drawCentered(heading, true, 26, 236, 540, p.ink);
 
 			if (progress.empty())
-				progress = isHotspotHost ? "Starting 5 GHz Car Hotspot..." : "Searching for BananaDS-MP...";
+				progress = isHotspotAuto ? "Looking for another handheld..."
+					: isHotspotHost ? "Starting 5 GHz Car Hotspot..."
+					: "Searching for BananaDS-MP...";
 			box("slot", false, 48, 282, 544, 68);
 			const float progW = text(progress, true, 19, 0, 0, p.accent, false, 0, true);
 			if (progW <= 508.0f)
@@ -1440,6 +1606,48 @@ namespace banana
 
 			drawCentered("Never plug OTG into OTG.", false, 17, 274, 540, p.muted);
 		}
+		else if (isHotspotAuto)
+		{
+			drawCentered("Wireless Multiplayer", true, 24, 48, 540, p.ink);
+			const bool hostOn = (mpWait->state == MpWait::CONNECTED && mpWait->role == MpWait::ROLE_HOST);
+			const bool guestOn = (mpWait->state == MpWait::CONNECTED && mpWait->role == MpWait::ROLE_GUEST);
+
+			// Left card: Player 1 (Host) — neutral while connecting, highlighted when connected as Host
+			box("slot", false, 48, 102, 256, 150);
+			if (hostOn)
+			{
+				be->fill(X(52), X(106), X(248), X(10), greenCol);
+				be->fill(X(52), X(106), X(3), X(142), greenCol);
+				be->fill(X(297), X(106), X(3), X(142), greenCol);
+				be->fill(X(52), X(245), X(248), X(3), greenCol);
+			}
+			else
+			{
+				be->fill(X(54), X(108), X(244), X(6), greenCol);
+			}
+			drawCenteredAt("Player 1 (Host)", true, 20, 176.0f, 134, 236, hostOn ? greenCol : p.ink);
+			drawCenteredAt("Starts the room", true, 18, 176.0f, 174, 236, hostOn ? p.ink : p.muted);
+			drawCenteredAt("Automatic if first", false, 16, 176.0f, 208, 236, p.muted);
+
+			// Right card: Player 2 (Guest) — neutral while connecting, highlighted when connected as Guest
+			box("slot", false, 336, 102, 256, 150);
+			if (guestOn)
+			{
+				be->fill(X(340), X(106), X(248), X(10), blueCol);
+				be->fill(X(340), X(106), X(3), X(142), blueCol);
+				be->fill(X(585), X(106), X(3), X(142), blueCol);
+				be->fill(X(340), X(245), X(248), X(3), blueCol);
+			}
+			else
+			{
+				be->fill(X(342), X(108), X(244), X(6), blueCol);
+			}
+			drawCenteredAt("Player 2 (Guest)", true, 20, 464.0f, 134, 236, guestOn ? blueCol : p.ink);
+			drawCenteredAt("Joins the room", true, 18, 464.0f, 174, 236, guestOn ? p.ink : p.muted);
+			drawCenteredAt("Automatic if found", false, 16, 464.0f, 208, 236, p.muted);
+
+			drawCentered("Press Wireless on both handhelds \xe2\x80\x94 no router needed.", false, 17, 274, 540, p.muted);
+		}
 		else
 		{
 			drawCentered("Car Hotspot Multiplayer", true, 24, 48, 540, p.ink);
@@ -1488,6 +1696,12 @@ namespace banana
 		{
 			std::string roleMsg;
 			if (isUsb)
+			{
+				roleMsg = (mpWait->role == MpWait::ROLE_HOST)
+					? "Player 1 (Host) ready \xe2\x80\x94 launching!"
+					: "Player 2 (Guest) ready \xe2\x80\x94 launching!";
+			}
+			else if (isHotspotAuto)
 			{
 				roleMsg = (mpWait->role == MpWait::ROLE_HOST)
 					? "Player 1 (Host) ready \xe2\x80\x94 launching!"
@@ -1558,7 +1772,7 @@ namespace banana
 		}
 
 		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
-		const auto rows = visibleRows(mpTransport, linkOn);
+		const auto rows = visibleRows(mpTransport, linkOn, mpBiosMissing.empty());
 		const int nRows = (int)rows.size();
 		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
 		const MpRow curRow = rows[mpRow];
@@ -1707,7 +1921,7 @@ namespace banana
 		beginScreen(1);
 		box("screen", false, 0, 0, 640, 480);
 		box("bubble", false, 18, 14, 604, 54);
-		text("Multiplayer", true, 22, 38, 28, p.ink);
+		text("Advanced Multiplayer", true, 22, 38, 28, p.ink);
 		for (int i = 0; i < MP_VIS && mpTop + i < nRows; i++)
 		{
 			const int idx = mpTop + i;
