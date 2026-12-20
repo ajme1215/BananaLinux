@@ -10,6 +10,17 @@ exec 8>/run/banana/wifi-hook.lock
 flock -w 10 8 || :
 case $1 in
 pre)
+    if [ -d /run/banana/mp-hotspot ] || pidof hostapd >/dev/null 2>&1; then
+        if grep -q '^was_wifi=1$' /run/banana/mp-hotspot/state 2>/dev/null ||
+           grep -q '^1$' /run/banana/mp-hotspot/was_wifi 2>/dev/null; then
+            touch /run/banana/wifi-was-up
+        fi
+        if [ -d /run/banana/mp-hotspot ]; then
+            [ -x /usr/libexec/banana/mp-hotspot ] && MP_HOTSPOT_NO_RESTORE=1 /usr/libexec/banana/mp-hotspot cancel 8>&- 2>/dev/null || :
+        else
+            [ -x /usr/libexec/banana/mp-hotspot ] && MP_HOTSPOT_NO_RESTORE=1 /usr/libexec/banana/mp-hotspot down 8>&- 2>/dev/null || :
+        fi
+    fi
     [ -f /run/banana/wpa.pid ] && touch /run/banana/wifi-was-up
     /usr/libexec/banana/wifi down 8>&-
     modprobe -r rtw88_8821cs 2>/dev/null

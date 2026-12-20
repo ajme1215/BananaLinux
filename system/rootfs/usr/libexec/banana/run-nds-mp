@@ -13,11 +13,11 @@ L=/data/banana/logs/bananads-mp
 STATES=/data/states/pixelado-core-bananads
 mkdir -p "$D" "$L" /data/saves/nds "$STATES"
 
-# Always clean up any active USB multiplayer link on emulator exit or launch failure.
-MP_USB_CLEANED=0
-cleanup_mp_usb() {
-    [ "$MP_USB_CLEANED" = 1 ] && return 0
-    MP_USB_CLEANED=1
+# Always clean up any active USB or Car Hotspot multiplayer link on emulator exit or launch failure.
+MP_LINKS_CLEANED=0
+cleanup_mp_links() {
+    [ "$MP_LINKS_CLEANED" = 1 ] && return 0
+    MP_LINKS_CLEANED=1
     trap - EXIT INT TERM HUP
     for helper in /usr/libexec/banana/mp-usb /data/banana/mp/mp-usb; do
         if [ -f "$helper" ]; then
@@ -25,11 +25,19 @@ cleanup_mp_usb() {
             break
         fi
     done
+    if [ -d /run/banana/mp-hotspot ] || pidof hostapd >/dev/null 2>&1; then
+        for helper in /usr/libexec/banana/mp-hotspot /data/banana/mp/mp-hotspot; do
+            if [ -f "$helper" ]; then
+                /bin/sh "$helper" down >/dev/null 2>&1 || :
+                break
+            fi
+        done
+    fi
 }
-trap 'cleanup_mp_usb' EXIT
-trap 'cleanup_mp_usb; exit 130' INT
-trap 'cleanup_mp_usb; exit 143' TERM
-trap 'cleanup_mp_usb; exit 129' HUP
+trap 'cleanup_mp_links' EXIT
+trap 'cleanup_mp_links; exit 130' INT
+trap 'cleanup_mp_links; exit 143' TERM
+trap 'cleanup_mp_links; exit 129' HUP
 
 # Resolve pixelado-core-bananads: system rootfs (/usr/bin) first so Track B updates are never
 # shadowed by stale Track A /data/banana/mp/ files, with /data/banana/mp and Pixelado Party fallbacks.

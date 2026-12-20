@@ -28,9 +28,39 @@ stop() { [ -f "$1" ] || return 0; p=$(cat "$1"); [ -n "$p" ] && [ -d /proc/$p ] 
 DOWN_REQ=/run/banana/wifi-down-req
 SLEEP_LOG=${WIFI_SLEEP_LOG:-/data/banana/logs/sleep.log}
 LOCK_GOT=1
+hotspot_active() {
+    [ -d /run/banana/mp-hotspot ] && return 0
+    pidof hostapd >/dev/null 2>&1 && return 0
+    iw dev wlan0 info 2>/dev/null | grep -q 'type AP' && return 0
+    return 1
+}
+clear_hotspot() {
+    hotspot_active || return 0
+    if [ -x /usr/libexec/banana/mp-hotspot ]; then
+        MP_HOTSPOT_NO_RESTORE=1 /usr/libexec/banana/mp-hotspot down 9>&- >/dev/null 2>&1 || :
+    fi
+    if pidof hostapd >/dev/null 2>&1; then
+        killall hostapd 2>/dev/null || :
+        for i in 1 2 3 4 5 6 7 8 9 10; do pidof hostapd >/dev/null 2>&1 || break; sleep 0.2; done
+        killall -9 hostapd 2>/dev/null || :
+    fi
+    ip link set wlan0 down 2>/dev/null || :
+    ip addr flush dev wlan0 2>/dev/null || :
+    iw dev wlan0 set type managed 2>/dev/null || :
+    rm -f "$CTRL/wlan0" 2>/dev/null || :
+}
 case $1 in
-up|restart) rm -f "$DOWN_REQ"; exec 9>/run/banana/wifi.lock; flock 9 ;;
-scan) exec 9>/run/banana/wifi.lock; flock 9 ;;
+up|restart)
+    clear_hotspot
+    rm -f "$DOWN_REQ"
+    exec 9>/run/banana/wifi.lock
+    flock 9
+    ;;
+scan)
+    clear_hotspot
+    exec 9>/run/banana/wifi.lock
+    flock 9
+    ;;
 down)
     : > "$DOWN_REQ"
     exec 9>/run/banana/wifi.lock
@@ -53,6 +83,12 @@ up() {
     done
     [ -f "$DOWN_REQ" ] && return 0
     [ -d /sys/class/net/wlan0 ] || return 1
+    if hotspot_active; then
+        flock -u 9
+        clear_hotspot
+        flock 9
+    fi
+    [ -f "$DOWN_REQ" ] && return 0
     if running; then
         [ -f "$DOWN_REQ" ] && return 0
         pidof wpa_supplicant > /run/banana/wpa.pid
@@ -100,6 +136,12 @@ restart)
     ;;
 scan)
     rm -f "$DOWN_REQ"
+    if hotspot_active; then
+        flock -u 9
+        clear_hotspot
+        flock 9
+        [ -f "$DOWN_REQ" ] && { rm -f "$DOWN_REQ"; exit 0; }
+    fi
     cold=; running || { up || exit 1; [ -f "$DOWN_REQ" ] && { rm -f "$DOWN_REQ"; exit 0; }; cold=1; }
     flock -u 9
     $W scan >/dev/null      # FAIL-BUSY while one is running: its results come all the same

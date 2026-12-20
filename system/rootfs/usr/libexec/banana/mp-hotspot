@@ -1,21 +1,27 @@
 #!/bin/sh
-# Routerless Car Hotspot mode for DS Multiplayer: hostapd (2.4 GHz WPA2 AP + WMM) + BusyBox udhcpd.
-# Works with side-loaded binaries in /data/banana/mp/bin/ (Track A) or native rootfs binaries (Track B).
+# Routerless Car Hotspot mode for DS Multiplayer:
+#   5 GHz primary (hw_mode=a, VHT20/HT20, WMM) with automatic 2.4 GHz fallback + BusyBox udhcpd.
+# Works with native rootfs binaries (/usr/sbin, /sbin, /usr/bin, /bin) or side-loaded /data/banana/mp/bin/.
 # Logs hostapd, udhcpd, wpa_supplicant, and udhcpc output to /data/banana/logs/mp-hotspot.log.
-# On any host-up or join-up failure, automatically rolls back and restores normal BananaOS Wi-Fi.
+# On any host-up or join-up failure (or cancel), automatically rolls back and restores normal BananaOS Wi-Fi.
 #   mp-hotspot available          check if hostapd + udhcpd are present (exit 0 ok, 1 missing)
 #   mp-hotspot host-up            bring up AP "BananaDS-MP" on wlan0 (10.42.0.1/24) + udhcpd
-#   mp-hotspot join-up            connect wlan0 station to "BananaDS-MP" (8-10 s max, without altering wifi.conf)
+#   mp-hotspot join-up [timeout]  connect wlan0 station to "BananaDS-MP" (default 60s, without altering wifi.conf)
+#   mp-hotspot cancel             cancel an in-progress host-up/join-up and tear down cleanly
 #   mp-hotspot down               tear down hotspot/join and restore normal BananaOS Wi-Fi if it was on
 #   mp-hotspot status             print: off | host 10.42.0.1 BananaDS-MP | join <ip> 10.42.0.1 BananaDS-MP
 
 STATE_DIR=/run/banana/mp-hotspot
 STATE=$STATE_DIR/state
+CANCEL_FILE=$STATE_DIR/cancel
+OP_PID=$STATE_DIR/op.pid
 LOG_DIR=/data/banana/logs
 LOG=$LOG_DIR/mp-hotspot.log
 AP_SSID=${MP_HOTSPOT_SSID:-BananaDS-MP}
 AP_PSK=${MP_HOTSPOT_PSK:-bananads}
-AP_CHAN=${MP_HOTSPOT_CHAN:-6}
+AP_CHAN_5G=${MP_HOTSPOT_CHAN_5G:-149}
+AP_CHAN_2G=${MP_HOTSPOT_CHAN_2G:-${MP_HOTSPOT_CHAN:-6}}
+AP_COUNTRY=${MP_HOTSPOT_COUNTRY:-US}
 AP_IP=10.42.0.1
 CTRL=/run/wpa_supplicant
 
@@ -25,13 +31,22 @@ log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')" "$*" >>"$LOG" 2>/dev/null || :
 }
 
+progress() {
+    log "mp-hotspot: progress: $*"
+    echo "PROGRESS:$*" >&2
+}
+
 find_bin() {
-    for d in /data/banana/mp/bin /usr/sbin /sbin /usr/bin /bin; do
+    for d in /usr/sbin /sbin /usr/bin /bin /data/banana/mp/bin; do
         if [ -f "$d/$1" ]; then
             [ -x "$d/$1" ] || chmod a+x "$d/$1" 2>/dev/null
             [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }
         fi
     done
+    if b=$(command -v "$1" 2>/dev/null) && [ -n "$b" ]; then
+        echo "$b"
+        return 0
+    fi
     return 1
 }
 
@@ -48,21 +63,112 @@ find_udhcpd() {
     return 1
 }
 
+chan_to_freq() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$1" -ge 1 ] && [ "$1" -le 13 ]; then
+        echo $((2407 + $1 * 5))
+        return 0
+    fi
+    if [ "$1" -eq 14 ]; then
+        echo 2484
+        return 0
+    fi
+    if [ "$1" -ge 36 ] && [ "$1" -le 196 ]; then
+        echo $((5000 + $1 * 5))
+        return 0
+    fi
+    return 1
+}
+
+freq_to_chan() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$1" -ge 2412 ] && [ "$1" -le 2472 ]; then
+        echo $((($1 - 2407) / 5))
+        return 0
+    fi
+    if [ "$1" -eq 2484 ]; then
+        echo 14
+        return 0
+    fi
+    if [ "$1" -ge 5180 ] && [ "$1" -le 5980 ]; then
+        echo $((($1 - 5000) / 5))
+        return 0
+    fi
+    return 1
+}
+
+now_sec() {
+    if [ -r /proc/uptime ]; then
+        u=$(cat /proc/uptime 2>/dev/null || true)
+        u=${u%%.*}
+        case "$u" in
+            ''|*[!0-9]*) ;;
+            *) echo "$u"; return 0 ;;
+        esac
+    fi
+    date +%s 2>/dev/null || echo 0
+}
+
 pid_alive() {
     [ -f "$1" ] || return 1
     p=$(cat "$1" 2>/dev/null)
-    [ -n "$p" ] && [ -d "/proc/$p" ]
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null
 }
 
 stop_pid() {
     [ -f "$1" ] || return 0
     p=$(cat "$1" 2>/dev/null)
-    if [ -n "$p" ] && [ -d "/proc/$p" ]; then
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
         kill "$p" 2>/dev/null
-        for _ in 1 2 3 4 5; do [ -d "/proc/$p" ] || break; sleep 0.1; done
-        [ -d "/proc/$p" ] && kill -9 "$p" 2>/dev/null
+        for _ in 1 2 3 4 5; do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+        kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
     fi
     rm -f "$1"
+}
+
+kill_matching_proc() {
+    name=$1
+    req_substr=${2:-}
+    [ -n "$name" ] || return 0
+    [ -d /proc ] || return 0
+    for d in /proc/[0-9]*; do
+        [ -r "$d/cmdline" ] || continue
+        pid=${d#/proc/}
+        [ "$pid" = "$$" ] && continue
+        cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null || true)
+        [ -n "$cmd" ] || continue
+        argv0=${cmd%% *}
+        base=${argv0##*/}
+        matched=0
+        if [ -n "$req_substr" ]; then
+            case "$cmd" in
+                *"$req_substr"*)
+                    if [ "$base" = "$name" ]; then
+                        matched=1
+                    else
+                        case "$base" in
+                            busybox*)
+                                case "$cmd" in
+                                    *" $name "*) matched=1 ;;
+                                esac
+                                ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        elif [ "$base" = "$name" ]; then
+            matched=1
+        fi
+        if [ "$matched" = 1 ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || :
+            for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+            kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || :
+        fi
+    done
 }
 
 stop_daemons() {
@@ -70,7 +176,10 @@ stop_daemons() {
     stop_pid "$STATE_DIR/hostapd.pid"
     stop_pid "$STATE_DIR/wpa.pid"
     stop_pid "$STATE_DIR/udhcpc.pid"
-    rm -f "$CTRL/wlan0" 2>/dev/null
+    kill_matching_proc hostapd ""
+    kill_matching_proc udhcpd "$STATE_DIR/udhcpd.conf"
+    kill_matching_proc wpa_supplicant "$STATE_DIR/wpa-join.conf"
+    rm -f "$CTRL/wlan0" 2>/dev/null || :
 }
 
 wlan_ip() {
@@ -98,27 +207,232 @@ should_restore_wifi() {
     echo 0
 }
 
+read_was_wifi() {
+    ww=$(sed -n 's/^was_wifi=//p' "$STATE" 2>/dev/null | head -n 1)
+    [ -n "$ww" ] || ww=$(cat "$STATE_DIR/was_wifi" 2>/dev/null | head -n 1 | tr -cd '01')
+    [ -n "$ww" ] || ww=$(should_restore_wifi)
+    echo "$ww"
+}
+
+OP_DONE=0
+IN_CLEANUP=0
+
+disarm_traps() {
+    OP_DONE=1
+    trap - EXIT INT TERM HUP
+}
+
+apply_cancel_no_restore() {
+    if [ -f "$CANCEL_FILE" ] && grep -qx 'no_restore' "$CANCEL_FILE" 2>/dev/null; then
+        MP_HOTSPOT_NO_RESTORE=1
+    fi
+}
+
+stop_active_op() {
+    [ -d "$STATE_DIR" ] || return 0
+    if [ "${MP_HOTSPOT_NO_RESTORE:-0}" = 1 ]; then
+        echo "no_restore" > "$CANCEL_FILE" 2>/dev/null || :
+    else
+        : > "$CANCEL_FILE" 2>/dev/null || :
+    fi
+    pid=$(cat "$OP_PID" 2>/dev/null || true)
+    case "$pid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || :
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.2
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -9 "$pid" 2>/dev/null || :
+                for _ in 1 2 3 4 5; do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 0.1
+                done
+            fi
+        fi
+    fi
+}
+
+on_exit_trap() {
+    rc=$?
+    [ "$OP_DONE" = 1 ] && return 0
+    [ "$IN_CLEANUP" = 1 ] && return 0
+    IN_CLEANUP=1
+    trap - EXIT
+    trap '' INT TERM HUP
+    apply_cancel_no_restore
+    log "mp-hotspot: trap EXIT cleanup (rc=$rc)"
+    do_down "${WAS_WIFI:-$(read_was_wifi)}"
+    exit "$rc"
+}
+
+on_sig_trap() {
+    sig=$1
+    sig_rc=$2
+    [ "$OP_DONE" = 1 ] && exit "$sig_rc"
+    [ "$IN_CLEANUP" = 1 ] && exit "$sig_rc"
+    IN_CLEANUP=1
+    trap - EXIT
+    trap '' INT TERM HUP
+    apply_cancel_no_restore
+    log "mp-hotspot: trap $sig cleanup (rc=$sig_rc)"
+    do_down "${WAS_WIFI:-$(read_was_wifi)}"
+    exit "$sig_rc"
+}
+
+arm_traps() {
+    OP_DONE=0
+    IN_CLEANUP=0
+    trap 'on_exit_trap' EXIT
+    trap 'on_sig_trap INT 130' INT
+    trap 'on_sig_trap TERM 143' TERM
+    trap 'on_sig_trap HUP 129' HUP
+}
+
 do_down() {
     restore=${1:-0}
-    log "mp-hotspot: tearing down (restore_wifi=$restore)"
+    log "mp-hotspot: tearing down (restore_wifi=$restore no_restore=${MP_HOTSPOT_NO_RESTORE:-0})"
     stop_daemons
+    rm -f "$CTRL/wlan0" 2>/dev/null || :
     ip route del 255.255.255.255 dev wlan0 2>/dev/null || :
+    ip link set wlan0 down 2>/dev/null || :
     ip addr flush dev wlan0 2>/dev/null || :
+    IW=$(find_bin iw || true)
+    [ -n "$IW" ] && "$IW" dev wlan0 set type managed 2>/dev/null || :
+    ip link set wlan0 up 2>/dev/null || :
+    rm -f "$OP_PID" "$CANCEL_FILE"
     rm -rf "$STATE_DIR"
-    if [ "$restore" = 1 ] && [ -x /usr/libexec/banana/wifi ]; then
+    if [ "${MP_HOTSPOT_NO_RESTORE:-0}" != 1 ] && [ "$restore" = 1 ] && [ -x /usr/libexec/banana/wifi ]; then
         log "mp-hotspot: restoring normal BananaOS Wi-Fi"
         /usr/libexec/banana/wifi up </dev/null >>"$LOG" 2>&1 &
     fi
 }
 
+cancel_rollback() {
+    [ "$IN_CLEANUP" = 1 ] && exit 130
+    IN_CLEANUP=1
+    trap - EXIT
+    trap '' INT TERM HUP
+    OP_DONE=1
+    apply_cancel_no_restore
+    log "mp-hotspot: cancelled"
+    do_down "${WAS_WIFI:-$(read_was_wifi)}"
+    echo "mp-hotspot: cancelled" >&2
+    exit 130
+}
+
 fail_rollback() {
     rc=$1
     msg=$2
+    [ "$IN_CLEANUP" = 1 ] && exit "$rc"
+    IN_CLEANUP=1
+    trap - EXIT
+    trap '' INT TERM HUP
+    OP_DONE=1
+    apply_cancel_no_restore
     log "mp-hotspot: ERROR (rc=$rc): $msg"
     echo "mp-hotspot: $msg" >&2
-    do_down "${WAS_WIFI:-0}"
+    do_down "${WAS_WIFI:-$(read_was_wifi)}"
     exit "$rc"
 }
+
+write_hostapd_conf() {
+    band=$1
+    chan=$2
+    if [ "$band" = 5g ]; then
+        cat > "$STATE_DIR/hostapd.conf" <<EOF
+interface=wlan0
+driver=nl80211
+country_code=$AP_COUNTRY
+ieee80211d=1
+ssid=$AP_SSID
+hw_mode=a
+channel=$chan
+ieee80211n=1
+ieee80211ac=1
+vht_oper_chwidth=0
+wmm_enabled=1
+uapsd_advertisement_enabled=0
+beacon_int=100
+dtim_period=1
+disassoc_low_ack=0
+ap_max_inactivity=300
+max_num_sta=8
+ap_isolate=0
+ignore_broadcast_ssid=0
+auth_algs=1
+wpa=2
+wpa_passphrase=$AP_PSK
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF
+    else
+        cat > "$STATE_DIR/hostapd.conf" <<EOF
+interface=wlan0
+driver=nl80211
+country_code=$AP_COUNTRY
+ieee80211d=1
+ssid=$AP_SSID
+hw_mode=g
+channel=$chan
+ieee80211n=1
+wmm_enabled=1
+uapsd_advertisement_enabled=0
+beacon_int=100
+dtim_period=1
+disassoc_low_ack=0
+ap_max_inactivity=300
+max_num_sta=8
+ap_isolate=0
+ignore_broadcast_ssid=0
+auth_algs=1
+wpa=2
+wpa_passphrase=$AP_PSK
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF
+    fi
+}
+
+start_hostapd_and_wait() {
+    log_mark=$(wc -l < "$LOG" 2>/dev/null | tr -cd '0-9')
+    [ -n "$log_mark" ] || log_mark=0
+    "$HOSTAPD" "$STATE_DIR/hostapd.conf" </dev/null >>"$LOG" 2>&1 &
+    hpid=$!
+    echo "$hpid" > "$STATE_DIR/hostapd.pid"
+
+    ap_ready=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ -f "$CANCEL_FILE" ] && cancel_rollback
+        if ! kill -0 "$hpid" 2>/dev/null; then
+            break
+        fi
+        new_log=$(tail -n +"$((log_mark + 1))" "$LOG" 2>/dev/null || true)
+        if printf '%s\n' "$new_log" | grep -q 'AP-ENABLED'; then
+            ap_ready=1
+            break
+        fi
+        if printf '%s\n' "$new_log" | grep -q 'INTERFACE-DISABLED'; then
+            break
+        fi
+        sleep 0.2
+    done
+    [ "$ap_ready" = 1 ] && kill -0 "$hpid" 2>/dev/null
+}
+
+case "${1:-}" in
+    host-up|join-up|down|cancel)
+        log "mp-hotspot: enter cmd='$*' pid=$$ no_restore=${MP_HOTSPOT_NO_RESTORE:-0}"
+        ;;
+esac
 
 case "${1:-}" in
 available)
@@ -136,76 +450,83 @@ available)
     ;;
 
 host-up)
-    HOSTAPD=$(find_bin hostapd) || { echo "mp-hotspot: hostapd not found (expected /data/banana/mp/bin/hostapd or /usr/sbin/hostapd)" >&2; exit 2; }
-    UDHCPD=$(find_udhcpd) || { echo "mp-hotspot: udhcpd not found (expected /data/banana/mp/bin/udhcpd or busybox udhcpd)" >&2; exit 2; }
+    HOSTAPD=$(find_bin hostapd) || {
+        msg="hostapd not found (expected /usr/sbin/hostapd or /data/banana/mp/bin/hostapd)"
+        log "mp-hotspot: ERROR (rc=2): $msg"
+        echo "mp-hotspot: $msg" >&2
+        exit 2
+    }
+    UDHCPD=$(find_udhcpd) || {
+        msg="udhcpd not found (expected /usr/sbin/udhcpd, busybox udhcpd, or /data/banana/mp/bin/udhcpd)"
+        log "mp-hotspot: ERROR (rc=2): $msg"
+        echo "mp-hotspot: $msg" >&2
+        exit 2
+    }
     IW=$(find_bin iw || true)
 
-    mkdir -p "$STATE_DIR"
-    WAS_WIFI=$(sed -n 's/^was_wifi=//p' "$STATE" 2>/dev/null | head -n 1)
-    [ -n "$WAS_WIFI" ] || WAS_WIFI=$(should_restore_wifi)
+    mkdir -p "$STATE_DIR" || {
+        msg="failed to create $STATE_DIR"
+        log "mp-hotspot: ERROR (rc=2): $msg"
+        echo "mp-hotspot: $msg" >&2
+        exit 2
+    }
+    rm -f "$CANCEL_FILE"
+    echo "$$" > "$OP_PID"
+    WAS_WIFI=$(read_was_wifi)
+    printf '%s\n' "$WAS_WIFI" > "$STATE_DIR/was_wifi"
+    arm_traps
 
-    log "=== mp-hotspot host-up (ssid=$AP_SSID chan=$AP_CHAN ip=$AP_IP was_wifi=$WAS_WIFI hostapd=$HOSTAPD udhcpd=$UDHCPD) ==="
+    log "=== mp-hotspot host-up (ssid=$AP_SSID chan5g=$AP_CHAN_5G chan2g=$AP_CHAN_2G country=$AP_COUNTRY ip=$AP_IP was_wifi=$WAS_WIFI hostapd=$HOSTAPD udhcpd=$UDHCPD) ==="
 
-    # Tear down normal Wi-Fi before starting AP (banana/wifi down manages wifi.lock internally).
+    progress "Stopping normal Wi-Fi..."
     stop_daemons
     [ -x /usr/libexec/banana/wifi ] && /usr/libexec/banana/wifi down </dev/null >>"$LOG" 2>&1 || :
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
 
     ensure_wlan0 || fail_rollback 3 "wlan0 interface not found"
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
 
+    # Keep wlan0 DOWN with no IPv4 address until hostapd reaches AP-ENABLED
+    # (prevents nl80211 "Failed to set beacon parameters" / INTERFACE-DISABLED race).
     ip link set wlan0 down 2>/dev/null || :
     ip addr flush dev wlan0 2>/dev/null || :
-    ip link set wlan0 up || fail_rollback 3 "failed to bring wlan0 up"
-    ip addr add "$AP_IP/24" dev wlan0 || fail_rollback 3 "failed to assign $AP_IP/24 on wlan0"
-    [ -n "$IW" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || :
+    [ -n "$IW" ] && "$IW" reg set "$AP_COUNTRY" 2>/dev/null || :
 
-    cat > "$STATE_DIR/hostapd.conf" <<EOF
-interface=wlan0
-driver=nl80211
-ssid=$AP_SSID
-hw_mode=g
-channel=$AP_CHAN
-ieee80211n=1
-wmm_enabled=1
-ap_isolate=0
-ignore_broadcast_ssid=0
-auth_algs=1
-wpa=2
-wpa_passphrase=$AP_PSK
-wpa_key_mgmt=WPA-PSK
-rsn_pairwise=CCMP
-EOF
+    write_hostapd_conf 5g "$AP_CHAN_5G"
+    progress "Starting 5 GHz hotspot (ch $AP_CHAN_5G)..."
 
-    # Start hostapd in foreground (backgrounded by shell, detached from popen stdio) so all logs go to $LOG.
-    log_mark=$(wc -l < "$LOG" 2>/dev/null || echo 0)
-    "$HOSTAPD" "$STATE_DIR/hostapd.conf" </dev/null >>"$LOG" 2>&1 &
-    hpid=$!
-    echo "$hpid" > "$STATE_DIR/hostapd.pid"
+    if start_hostapd_and_wait; then
+        ACTIVE_BAND=5g
+        ACTIVE_CHAN=$AP_CHAN_5G
+    else
+        stop_pid "$STATE_DIR/hostapd.pid"
+        ip link set wlan0 down 2>/dev/null || :
+        ip addr flush dev wlan0 2>/dev/null || :
+        [ -f "$CANCEL_FILE" ] && cancel_rollback
 
-    ap_ready=0
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        if [ ! -d "/proc/$hpid" ]; then
-            break
+        progress "5 GHz unavailable, falling back to 2.4 GHz (ch $AP_CHAN_2G)..."
+        write_hostapd_conf 2g "$AP_CHAN_2G"
+        if ! start_hostapd_and_wait; then
+            [ -f "$CANCEL_FILE" ] && cancel_rollback
+            last=$(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')
+            fail_rollback 4 "hostapd failed to enable AP ($last)"
         fi
-        if tail -n +"$((log_mark + 1))" "$LOG" 2>/dev/null | grep -q 'AP-ENABLED'; then
-            ap_ready=1
-            break
-        fi
-        sleep 0.2
-    done
-    if [ ! -d "/proc/$hpid" ]; then
-        last=$(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')
-        fail_rollback 4 "hostapd exited early ($last)"
-    fi
-    if [ "$ap_ready" != 1 ]; then
-        log "mp-hotspot: hostapd alive (pid $hpid) without AP-ENABLED yet; continuing"
+        ACTIVE_BAND=2g
+        ACTIVE_CHAN=$AP_CHAN_2G
     fi
 
-    # Re-apply static IP & broadcast route after hostapd switches wlan0 to AP mode (required before udhcpd binds).
-    ip link set wlan0 up 2>/dev/null || :
-    ip addr replace "$AP_IP/24" dev wlan0 || fail_rollback 4 "failed to keep $AP_IP/24 on wlan0"
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
+
+    # Assign static IP & broadcast route only after hostapd confirms AP-ENABLED.
+    progress "Configuring hotspot network..."
+    ip link set wlan0 up || fail_rollback 4 "failed to bring wlan0 up"
+    ip addr replace "$AP_IP/24" dev wlan0 || fail_rollback 4 "failed to assign $AP_IP/24 on wlan0"
     ip route replace 255.255.255.255 dev wlan0 2>/dev/null || :
     [ -n "$IW" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || :
 
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
+
+    progress "Starting DHCP server..."
     : > "$STATE_DIR/udhcpd.leases"
     cat > "$STATE_DIR/udhcpd.conf" <<EOF
 start 10.42.0.10
@@ -226,72 +547,128 @@ EOF
     echo "$upid" > "$STATE_DIR/udhcpd.pid"
 
     sleep 0.4
-    if [ ! -d "/proc/$upid" ]; then
+    if ! kill -0 "$upid" 2>/dev/null; then
         last=$(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')
         fail_rollback 5 "udhcpd failed to start ($last)"
     fi
+
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
 
     cat > "$STATE" <<EOF
 role=host
 ip=$AP_IP
 ssid=$AP_SSID
+band=$ACTIVE_BAND
+channel=$ACTIVE_CHAN
 was_wifi=$WAS_WIFI
 EOF
-    log "mp-hotspot: host-up ready on $AP_IP (hostapd=$hpid udhcpd=$upid)"
+    rm -f "$OP_PID" "$CANCEL_FILE"
+    log "mp-hotspot: host-up ready on $AP_IP (band=$ACTIVE_BAND chan=$ACTIVE_CHAN hostapd=$hpid udhcpd=$upid)"
+    disarm_traps
     echo "$AP_IP"
     exit 0
     ;;
 
 join-up)
+    timeout_sec=${2:-60}
+    case "$timeout_sec" in
+        ''|*[!0-9]*) timeout_sec=60 ;;
+    esac
+    [ "$timeout_sec" -gt 0 ] || timeout_sec=60
+
     IW=$(find_bin iw || true)
-    mkdir -p "$STATE_DIR"
-    WAS_WIFI=$(sed -n 's/^was_wifi=//p' "$STATE" 2>/dev/null | head -n 1)
-    [ -n "$WAS_WIFI" ] || WAS_WIFI=$(should_restore_wifi)
+    mkdir -p "$STATE_DIR" || {
+        msg="failed to create $STATE_DIR"
+        log "mp-hotspot: ERROR (rc=2): $msg"
+        echo "mp-hotspot: $msg" >&2
+        exit 2
+    }
+    rm -f "$CANCEL_FILE"
+    echo "$$" > "$OP_PID"
+    WAS_WIFI=$(read_was_wifi)
+    printf '%s\n' "$WAS_WIFI" > "$STATE_DIR/was_wifi"
+    arm_traps
 
-    # Compute exact 2.4 GHz channel frequency (ch 6 -> 2437 MHz) so wpa_supplicant scans one channel (~0.3 s).
-    AP_FREQ=$((2407 + AP_CHAN * 5))
-    log "=== mp-hotspot join-up (ssid=$AP_SSID chan=$AP_CHAN freq=$AP_FREQ was_wifi=$WAS_WIFI) ==="
+    WPA_SUPPLICANT=$(find_bin wpa_supplicant) || fail_rollback 2 "wpa_supplicant not found"
+    WPA_CLI=$(find_bin wpa_cli) || fail_rollback 2 "wpa_cli not found"
+    UDHCPC=$(find_bin udhcpc) || fail_rollback 2 "udhcpc not found"
 
+    FREQ_5G=$(chan_to_freq "$AP_CHAN_5G" || true)
+    FREQ_2G=$(chan_to_freq "$AP_CHAN_2G" || true)
+    if [ -n "$FREQ_5G" ] && [ -n "$FREQ_2G" ] && [ "$FREQ_5G" != "$FREQ_2G" ]; then
+        SCAN_FREQS="$FREQ_5G $FREQ_2G"
+    elif [ -n "$FREQ_5G" ]; then
+        SCAN_FREQS="$FREQ_5G"
+    elif [ -n "$FREQ_2G" ]; then
+        SCAN_FREQS="$FREQ_2G"
+    else
+        SCAN_FREQS="5745 2437"
+    fi
+
+    log "=== mp-hotspot join-up (ssid=$AP_SSID freqs='$SCAN_FREQS' country=$AP_COUNTRY timeout=${timeout_sec}s was_wifi=$WAS_WIFI wpa_supplicant=$WPA_SUPPLICANT wpa_cli=$WPA_CLI udhcpc=$UDHCPC) ==="
+
+    progress "Preparing Wi-Fi..."
     stop_daemons
     [ -x /usr/libexec/banana/wifi ] && /usr/libexec/banana/wifi down </dev/null >>"$LOG" 2>&1 || :
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
 
     ensure_wlan0 || fail_rollback 3 "wlan0 interface not found"
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
 
-    ip link set wlan0 up || fail_rollback 3 "failed to bring wlan0 up"
+    ip link set wlan0 down 2>/dev/null || :
     ip addr flush dev wlan0 2>/dev/null || :
+    [ -n "$IW" ] && "$IW" dev wlan0 set type managed 2>/dev/null || :
+    ip link set wlan0 up || fail_rollback 3 "failed to bring wlan0 up"
+    [ -n "$IW" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || :
 
     cat > "$STATE_DIR/wpa-join.conf" <<EOF
 ctrl_interface=$CTRL
+country=$AP_COUNTRY
+ap_scan=1
+disable_scan_offload=1
 update_config=0
 network={
     ssid="$AP_SSID"
     psk="$AP_PSK"
     key_mgmt=WPA-PSK
     scan_ssid=1
-    scan_freq=$AP_FREQ
+    scan_freq=$SCAN_FREQS
+    bgscan=""
 }
 EOF
 
-    wpa_supplicant -B -i wlan0 -c "$STATE_DIR/wpa-join.conf" -P "$STATE_DIR/wpa.pid" </dev/null >>"$LOG" 2>&1 || \
-        fail_rollback 4 "wpa_supplicant failed to start"
+    progress "Searching for $AP_SSID..."
+    if ! "$WPA_SUPPLICANT" -B -i wlan0 -c "$STATE_DIR/wpa-join.conf" -P "$STATE_DIR/wpa.pid" </dev/null >>"$LOG" 2>&1; then
+        last=$(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')
+        fail_rollback 4 "wpa_supplicant failed to start ($last)"
+    fi
 
-    # Short 6 s association timeout (12 x 0.5 s) so banana-ui never freezes if Host isn't up yet.
     joined=0
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        st=$(wpa_cli -p "$CTRL" -i wlan0 status 2>/dev/null)
-        if echo "$st" | grep -qx 'wpa_state=COMPLETED'; then
+    st=""
+    deadline=$(($(now_sec) + timeout_sec))
+    while :; do
+        [ -f "$CANCEL_FILE" ] && cancel_rollback
+        st=$("$WPA_CLI" -p "$CTRL" -i wlan0 status 2>/dev/null || true)
+        if printf '%s\n' "$st" | grep -qx 'wpa_state=COMPLETED'; then
             joined=1
             break
         fi
+        [ "$(now_sec)" -ge "$deadline" ] && break
         sleep 0.5
     done
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
     if [ "$joined" != 1 ]; then
-        fail_rollback 5 "Hotspot '$AP_SSID' not found (start Host first)"
+        last_st=$(printf '%s' "$st" | tr '\n' ' ')
+        fail_rollback 5 "Hotspot '$AP_SSID' not found (start Host first; last_status='$last_st')"
     fi
 
-    # Short 3 s DHCP timeout (3 tries x 1 s) -> total join-up worst-case <= 9 s.
-    udhcpc -n -q -t 3 -T 1 -i wlan0 -p "$STATE_DIR/udhcpc.pid" -s /usr/share/udhcpc/default.script </dev/null >>"$LOG" 2>&1 || \
-        fail_rollback 6 "Connected to '$AP_SSID' but DHCP lease timed out"
+    progress "Connected — getting IP address..."
+    if ! "$UDHCPC" -n -q -t 5 -T 1 -i wlan0 -p "$STATE_DIR/udhcpc.pid" -s /usr/share/udhcpc/default.script </dev/null >>"$LOG" 2>&1; then
+        [ -f "$CANCEL_FILE" ] && cancel_rollback
+        last=$(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')
+        fail_rollback 6 "Connected to '$AP_SSID' but DHCP lease timed out ($last)"
+    fi
+    [ -f "$CANCEL_FILE" ] && cancel_rollback
 
     MY_IP=$(wlan_ip)
     [ -n "$MY_IP" ] || fail_rollback 6 "No IPv4 address assigned on wlan0"
@@ -299,22 +676,56 @@ EOF
     ip route replace 255.255.255.255 dev wlan0 2>/dev/null || :
     [ -n "$IW" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || :
 
+    JOIN_FREQ=$(printf '%s\n' "$st" | sed -n 's/^freq=//p' | head -n 1 | tr -cd '0-9')
+    JOIN_BAND=""
+    JOIN_CHAN=""
+    if [ -n "$JOIN_FREQ" ]; then
+        if [ "$JOIN_FREQ" -ge 5000 ]; then
+            JOIN_BAND=5g
+        else
+            JOIN_BAND=2g
+        fi
+        JOIN_CHAN=$(freq_to_chan "$JOIN_FREQ" || true)
+    fi
+
     cat > "$STATE" <<EOF
 role=join
 ip=$MY_IP
 host_ip=$AP_IP
 ssid=$AP_SSID
+band=$JOIN_BAND
+channel=$JOIN_CHAN
 was_wifi=$WAS_WIFI
 EOF
-    log "mp-hotspot: join-up ready on $MY_IP (host=$AP_IP)"
+    rm -f "$OP_PID" "$CANCEL_FILE"
+    log "mp-hotspot: join-up ready on $MY_IP (host=$AP_IP band=${JOIN_BAND:-?} chan=${JOIN_CHAN:-?})"
+    disarm_traps
     echo "$MY_IP"
     exit 0
     ;;
 
+cancel)
+    if [ ! -d "$STATE_DIR" ]; then
+        exit 0
+    fi
+    WAS_WIFI=$(read_was_wifi)
+    stop_active_op
+    if [ -d "$STATE_DIR" ]; then
+        WAS_WIFI=$(read_was_wifi)
+        do_down "$WAS_WIFI"
+    fi
+    exit 0
+    ;;
+
 down)
-    WAS_WIFI=$(sed -n 's/^was_wifi=//p' "$STATE" 2>/dev/null | head -n 1)
-    [ -n "$WAS_WIFI" ] || WAS_WIFI=$(should_restore_wifi)
-    do_down "$WAS_WIFI"
+    had_state=0
+    [ -d "$STATE_DIR" ] && had_state=1
+    WAS_WIFI=$(read_was_wifi)
+    stop_active_op
+    if [ -d "$STATE_DIR" ] || [ "$had_state" = 0 ]; then
+        [ -d "$STATE_DIR" ] && WAS_WIFI=$(read_was_wifi)
+        do_down "$WAS_WIFI"
+    fi
     exit 0
     ;;
 
@@ -331,16 +742,17 @@ status)
         exit 0
     elif [ "$role" = join ] && pid_alive "$STATE_DIR/wpa.pid"; then
         cur=$(wlan_ip)
-        [ -n "$cur" ] && ip=$cur
-        echo "join ${ip:-?} $AP_IP ${ssid:-$AP_SSID}"
-        exit 0
+        if [ -n "$cur" ]; then
+            echo "join $cur $AP_IP ${ssid:-$AP_SSID}"
+            exit 0
+        fi
     fi
     echo "off"
     exit 0
     ;;
 
 *)
-    echo "usage: mp-hotspot available|host-up|join-up|down|status" >&2
+    echo "usage: mp-hotspot available|host-up|join-up [timeout]|cancel|down|status" >&2
     exit 2
     ;;
 esac

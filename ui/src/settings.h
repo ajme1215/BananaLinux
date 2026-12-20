@@ -227,7 +227,7 @@ namespace banana
 		Result press(Key k);
 		void release(Key k);
 		Result touch(float x, float y, bool down);	// bottom panel, device px
-		bool takePendingLaunch();	// true once after an async launcher (USB auto-connect) prepared launchOverride + launchPath
+		bool takePendingLaunch();	// true once after an async launcher (USB auto-connect or Car Hotspot) prepared launchOverride + launchPath
 		void render();
 		// the textures the pages keep (the headless test's mem): their entries, the bytes they hold, the byte budget
 		struct CacheStats { size_t entries = 0, bytes = 0, budget = 0; };
@@ -488,9 +488,9 @@ namespace banana
 		std::string mpBiosMissing;	// missing/invalid BIOS/firmware filenames in /data/bios (empty when all 3 valid)
 		std::vector<std::string> mpRecentIps;
 		bool mpTransportInit = false;	// true once default transport has been selected for this session
-		bool mpPendingLaunch = false;	// async USB auto-connect succeeded and prepared launchOverride + launchPath
-		struct MpUsbWait;
-		std::shared_ptr<MpUsbWait> mpWait;
+		bool mpPendingLaunch = false;	// async USB auto-connect or Car Hotspot succeeded and prepared launchOverride + launchPath
+		struct MpWait;
+		std::shared_ptr<MpWait> mpWait;
 		void openMultiplayer();
 		void mpRefresh();
 		Result mpStartSession(const std::string& wifiLocal, bool firmwareBoot, bool skipNetCheck = false);
@@ -499,9 +499,10 @@ namespace banana
 		void releaseMultiplayer(Key k);
 		Result touchMultiplayer(float cx, float cy);
 		void renderMultiplayer();
-		void renderMpUsbModal();
+		void renderMpWaitModal();
 		void startMpUsbAuto(bool dlp);
-		bool mpUsbWaiting() const;
+		void startMpHotspot(bool isHost, bool dlp);
+		bool mpWaiting() const;
 		void mpCancelWait();
 		bool mpUpdate(double nowMs);
 		int mpWake(double nowMs) const;
