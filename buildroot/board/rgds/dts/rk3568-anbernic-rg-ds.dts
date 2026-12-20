@@ -1285,7 +1285,6 @@
 };
 
 &usb2phy0_otg {
-	phy-supply = <&otg_switch>;
 	status = "okay";
 };
 

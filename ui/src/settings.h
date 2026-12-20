@@ -225,7 +225,9 @@ namespace banana
 		// for it on their own wake instead
 		std::function<void()> wakeHost;
 		Result press(Key k);
+		void release(Key k);
 		Result touch(float x, float y, bool down);	// bottom panel, device px
+		bool takePendingLaunch();	// true once after an async launcher (USB auto-connect) prepared launchOverride + launchPath
 		void render();
 		// the textures the pages keep (the headless test's mem): their entries, the bytes they hold, the byte budget
 		struct CacheStats { size_t entries = 0, bytes = 0, budget = 0; };
@@ -485,13 +487,24 @@ namespace banana
 		std::string mpUsbState;		// "off" | "host 10.42.1.1 <if>" | "guest 10.42.1.2 10.42.1.1 <if>"
 		std::string mpBiosMissing;	// missing/invalid BIOS/firmware filenames in /data/bios (empty when all 3 valid)
 		std::vector<std::string> mpRecentIps;
+		bool mpTransportInit = false;	// true once default transport has been selected for this session
+		bool mpPendingLaunch = false;	// async USB auto-connect succeeded and prepared launchOverride + launchPath
+		struct MpUsbWait;
+		std::shared_ptr<MpUsbWait> mpWait;
 		void openMultiplayer();
 		void mpRefresh();
 		Result mpStartSession(const std::string& wifiLocal, bool firmwareBoot, bool skipNetCheck = false);
 		Result finishMpIpEntry();
 		Result pressMultiplayer(Key k);
+		void releaseMultiplayer(Key k);
 		Result touchMultiplayer(float cx, float cy);
 		void renderMultiplayer();
+		void renderMpUsbModal();
+		void startMpUsbAuto(bool dlp);
+		bool mpUsbWaiting() const;
+		void mpCancelWait();
+		bool mpUpdate(double nowMs);
+		int mpWake(double nowMs) const;
 		// the keyboard types a text for a purpose: a Wi-Fi password, or an account's name or password
 		// (banana/accounts.conf: RetroAchievements for DraStic and RetroArch, ScreenScraper for the scraper to come)
 		enum Entry { ENTRY_WIFI, ENTRY_RA_USER, ENTRY_RA_PASS, ENTRY_SS_USER, ENTRY_SS_PASS, ENTRY_IGDB_ID, ENTRY_IGDB_SECRET, ENTRY_SMB_USER, ENTRY_SMB_PASS, ENTRY_GAME_NAME, ENTRY_GAME_SORT, ENTRY_ART_SEARCH, ENTRY_DS_NAME, ENTRY_SEARCH, ENTRY_HS_ADDR, ENTRY_HS_CODE, ENTRY_HS_URL, ENTRY_HS_PORT, ENTRY_HS_NAME, ENTRY_HS_SLOT, ENTRY_BETA_PASS, ENTRY_GET_SEARCH, ENTRY_FOLDER, ENTRY_RENAME, ENTRY_BSHARE_PIN, ENTRY_BSHARE_MYPIN, ENTRY_SERVER, ENTRY_MP_IP } entry = ENTRY_WIFI;

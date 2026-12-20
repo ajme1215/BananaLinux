@@ -1569,6 +1569,7 @@ namespace banana
 
 	void Settings::close()
 	{
+		mpCancelWait();
 		mOpen = false;
 		page = LIST;
 		wizard = false;
@@ -2103,6 +2104,18 @@ namespace banana
 		case Key::START: mOpen = false; return CLOSED;
 		default: return NONE;
 		}
+	}
+
+	void Settings::release(Key k)
+	{
+		if (page == MULTIPLAYER) releaseMultiplayer(k);
+	}
+
+	bool Settings::takePendingLaunch()
+	{
+		bool r = mpPendingLaunch;
+		mpPendingLaunch = false;
+		return r;
 	}
 
 	const Settings::Item* Settings::itemByKey(const std::string& key) const
@@ -3713,6 +3726,7 @@ namespace banana
 		if (fm && updateFiles(t)) changed = true;	// (a job's progress, its end)
 		if (bs && page == BSHARE && updateBshare(t)) changed = true;
 		if (page == ACHIEVEMENTS && achLoader && achLoader->gen() != achSeen) changed = true;	// (the list, a badge)
+		if (page == MULTIPLAYER && mpUpdate(t)) changed = true;
 		if (srv && updateServers(t)) changed = true;	// (also under the keyboard: a login answered; Files' row of the job)
 		if (page == UPDATES && applying && now >= nextStatus2)
 		{
@@ -3823,6 +3837,11 @@ namespace banana
 
 	int Settings::pageWake(double t) const
 	{
+		if (page == MULTIPLAYER)
+		{
+			int mw = mpWake(t);
+			if (mw >= 0) return mw;
+		}
 		// (Home server: a probe's or a pairing's answer, and the pairing screen's countdown)
 		if (hsBusy() || (hsStep && hsJob.running())) return 100;
 		if (hsStep == 3) return page == HOMESRV ? 250 : 500;

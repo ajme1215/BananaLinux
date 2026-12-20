@@ -3261,7 +3261,11 @@ int main(int argc, char** argv)
 			std::lock_guard<std::mutex> l(worker.uiLock);
 			if (ev.type == InputEvent::TOUCH_DOWN && ev.screen == 1) settingsView.touch(ev.x, ev.y, true);
 			else if (ev.type == InputEvent::TOUCH_UP && ev.screen == 1) applySettings(settingsView.touch(ev.x, ev.y, false));
-			else if (ev.type == InputEvent::RELEASE) { if (rep.key == ev.key) rep.key = Key::NONE; }
+			else if (ev.type == InputEvent::RELEASE)
+			{
+				if (rep.key == ev.key) rep.key = Key::NONE;
+				settingsView.release(ev.key);
+			}
 			else if (ev.type == InputEvent::PRESS)
 			{
 				applySettings(settingsView.press(ev.key));
@@ -4187,6 +4191,7 @@ int main(int argc, char** argv)
 		{
 			std::lock_guard<std::mutex> l(worker.uiLock);
 			if (settingsView.update(now)) dirty = true;	// a Wi-Fi scan came back, a network joined
+			if (settingsView.takePendingLaunch()) applySettings(Settings::LAUNCH);
 			if (settingsView.takeLibraryChanged()) roms.due = now;	// box art fetched: the library again, at home
 		}
 		else if (settingsView.syncWaitsForWifi() || settingsView.watchesSync())

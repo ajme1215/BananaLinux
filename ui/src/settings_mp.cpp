@@ -2,8 +2,8 @@
 // Supports three selectable transports:
 //   0. Wi-Fi LAN      — normal home/router Wi-Fi (Host shows IP, Join picks recent or typed IP)
 //   1. Car Hotspot    — routerless 2.4 GHz Wi-Fi AP via mp-hotspot (hostapd + udhcpd, 10.42.0.1)
-//   2. USB-C Direct   — wired point-to-point USB networking via mp-usb (strictly separates USB Host [5V VBUS ON]
-//                       from USB Guest [Peripheral/g_ether ONLY, VBUS OFF] so both handhelds never drive 5V)
+//   2. USB Cable      — foolproof one-button USB-C Direct link via mp-usb auto-up (automatic Host/Guest
+//                       detection from OTG [Green] vs DC/USB [Blue] ports + button-mash-proof waiting modal)
 // Launches pixelado-core-bananads via /data/banana/mp/run-nds-mp (or /usr/libexec/banana/run-nds-mp)
 // without touching stock single-player BananaDS or SuperDrastic.
 #include "settings.h"
@@ -12,14 +12,23 @@
 #include "get_list.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
 #include <ifaddrs.h>
+#include <mutex>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 using rnds::Color;
@@ -29,11 +38,33 @@ namespace banana
 	namespace
 	{
 		enum MpTransport { TR_WIFI = 0, TR_HOTSPOT = 1, TR_USB = 2, TR_COUNT = 3 };
-		enum MpRow { MP_TRANSPORT, MP_HOST_MC, MP_HOST_DLP, MP_JOIN_MC, MP_JOIN_DLP, MP_PLAYERS, MP_STOP_LINK, MP_MAX_ROWS };
+		enum MpRow
+		{
+			MP_TRANSPORT,
+			MP_USB_AUTO,
+			MP_USB_DLP,
+			MP_HOST_MC,
+			MP_HOST_DLP,
+			MP_JOIN_MC,
+			MP_JOIN_DLP,
+			MP_PLAYERS,
+			MP_STOP_LINK
+		};
 		static const int MP_VIS = 5;
 		static const int MP_PLAYER_COUNTS[] = { 2, 3, 4, 8 };
 		static const int MP_PLAYER_NUM = 4;
 		static const size_t MP_RECENT_MAX = 5;
+		static constexpr double USB_HINT_DELAY_MS = 6000.0;
+		static constexpr double USB_HOLD_CANCEL_MS = 1000.0;
+		static constexpr double USB_LAUNCH_BANNER_MS = 450.0;
+		static constexpr int USB_AUTO_TIMEOUT_S = 60;
+
+		double mpNowMs()
+		{
+			timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+		}
 
 		bool validIpv4(const std::string& s)
 		{
@@ -46,6 +77,30 @@ namespace banana
 			size_t a = s.find_first_not_of(" \t\r\n");
 			if (a == std::string::npos) return "";
 			return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+		}
+
+		std::string firstNonEmptyLine(const std::string& s)
+		{
+			std::istringstream in(s);
+			std::string ln;
+			while (std::getline(in, ln))
+			{
+				ln = trimStr(ln);
+				if (!ln.empty()) return ln;
+			}
+			return "";
+		}
+
+		std::string lastNonEmptyLine(const std::string& s)
+		{
+			std::istringstream in(s);
+			std::string ln, last;
+			while (std::getline(in, ln))
+			{
+				ln = trimStr(ln);
+				if (!ln.empty()) last = ln;
+			}
+			return last;
 		}
 
 		std::string baseName(const std::string& f)
@@ -119,13 +174,15 @@ namespace banana
 		bool hasCoreBinary()
 		{
 			if (const char* e = getenv("BANANADS_MP_EMU"); e && *e) return access(e, F_OK) == 0;
-			return access("/data/banana/mp/pixelado-core-bananads", F_OK) == 0
-				|| access("/usr/bin/pixelado-core-bananads", F_OK) == 0
+			return access("/usr/bin/pixelado-core-bananads", F_OK) == 0
+				|| access("/data/banana/mp/pixelado-core-bananads", F_OK) == 0
 				|| access("/data/store/apps/pixelado-party/cores/ds/pixelado-core-bananads", F_OK) == 0;
 		}
 
 		std::string mpRunCommand()
 		{
+			if (access("/usr/libexec/banana/run-nds-mp", F_OK) == 0)
+				return "/usr/libexec/banana/run-nds-mp %ROM%";
 			if (access("/data/banana/mp/run-nds-mp", F_OK) == 0)
 				return "/bin/sh /data/banana/mp/run-nds-mp %ROM%";
 			return "/usr/libexec/banana/run-nds-mp %ROM%";
@@ -133,9 +190,9 @@ namespace banana
 
 		std::string findHelper(const char* name)
 		{
-			std::string p1 = std::string("/data/banana/mp/") + name;
+			std::string p1 = std::string("/usr/libexec/banana/") + name;
 			if (access(p1.c_str(), F_OK) == 0) return p1;
-			std::string p2 = std::string("/usr/libexec/banana/") + name;
+			std::string p2 = std::string("/data/banana/mp/") + name;
 			if (access(p2.c_str(), F_OK) == 0) return p2;
 			return "";
 		}
@@ -164,6 +221,109 @@ namespace banana
 			return 1;
 		}
 
+		void touchUsbCancelFile()
+		{
+			mkdir("/run/banana", 0755);
+			mkdir("/run/banana/mp-usb", 0755);
+			int fd = open("/run/banana/mp-usb/cancel", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+			if (fd >= 0) ::close(fd);
+		}
+
+		// Spawn /bin/sh <script> <arg1> [arg2] with detached stdin and separate stdout/stderr pipes.
+		int spawnAndCapture(const std::string& scriptPath, const char* arg1, const char* arg2,
+			std::atomic<pid_t>* pidSlot, std::string& outStr, std::string& errStr)
+		{
+			outStr.clear();
+			errStr.clear();
+			int outP[2] = { -1, -1 };
+			int errP[2] = { -1, -1 };
+			if (pipe2(outP, O_CLOEXEC) != 0) return 126;
+			if (pipe2(errP, O_CLOEXEC) != 0)
+			{
+				::close(outP[0]); ::close(outP[1]);
+				return 126;
+			}
+
+			pid_t pid = fork();
+			if (pid < 0)
+			{
+				::close(outP[0]); ::close(outP[1]);
+				::close(errP[0]); ::close(errP[1]);
+				return 126;
+			}
+			if (pid == 0)
+			{
+				setsid();
+				signal(SIGPIPE, SIG_DFL);
+				int devnull = open("/dev/null", O_RDONLY);
+				if (devnull >= 0)
+				{
+					dup2(devnull, STDIN_FILENO);
+					if (devnull > 2) ::close(devnull);
+				}
+				dup2(outP[1], STDOUT_FILENO);
+				dup2(errP[1], STDERR_FILENO);
+				::close(outP[0]); ::close(outP[1]);
+				::close(errP[0]); ::close(errP[1]);
+				if (arg2)
+					execl("/bin/sh", "sh", scriptPath.c_str(), arg1, arg2, (char*)nullptr);
+				else
+					execl("/bin/sh", "sh", scriptPath.c_str(), arg1, (char*)nullptr);
+				_exit(127);
+			}
+
+			::close(outP[1]);
+			::close(errP[1]);
+			if (pidSlot) pidSlot->store(pid);
+
+			int fdsOpen = 2;
+			struct pollfd pfds[2] = {
+				{ outP[0], POLLIN, 0 },
+				{ errP[0], POLLIN, 0 }
+			};
+			char buf[512];
+			while (fdsOpen > 0)
+			{
+				int pr = poll(pfds, 2, 250);
+				if (pr < 0)
+				{
+					if (errno == EINTR) continue;
+					break;
+				}
+				if (pr == 0) continue;
+				for (int i = 0; i < 2; i++)
+				{
+					if (pfds[i].fd < 0) continue;
+					if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
+					{
+						ssize_t n = read(pfds[i].fd, buf, sizeof(buf));
+						if (n > 0)
+						{
+							if (i == 0) outStr.append(buf, (size_t)n);
+							else errStr.append(buf, (size_t)n);
+						}
+						else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+						{
+							::close(pfds[i].fd);
+							pfds[i].fd = -1;
+							fdsOpen--;
+						}
+					}
+				}
+			}
+			if (pfds[0].fd >= 0) ::close(pfds[0].fd);
+			if (pfds[1].fd >= 0) ::close(pfds[1].fd);
+
+			int st = 0;
+			while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+			if (pidSlot) pidSlot->store(0);
+			outStr = trimStr(outStr);
+			errStr = trimStr(errStr);
+			if (WIFEXITED(st)) return WEXITSTATUS(st);
+			if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+			return 1;
+		}
+
 		std::string subnetPrefix(const std::string& ip)
 		{
 			size_t dot = ip.rfind('.');
@@ -176,7 +336,7 @@ namespace banana
 			{
 			case TR_WIFI: return "Wi-Fi LAN";
 			case TR_HOTSPOT: return "Car Hotspot";
-			case TR_USB: return "USB-C Direct";
+			case TR_USB: return "USB Cable";
 			default: return "Wi-Fi LAN";
 			}
 		}
@@ -185,6 +345,231 @@ namespace banana
 		{
 			return !st.empty() && st != "off";
 		}
+
+		std::vector<MpRow> visibleRows(int transport, bool linkOn)
+		{
+			std::vector<MpRow> rows;
+			rows.push_back(MP_TRANSPORT);
+			if (transport == TR_USB)
+			{
+				rows.push_back(MP_USB_AUTO);
+				rows.push_back(MP_USB_DLP);
+			}
+			else
+			{
+				rows.push_back(MP_HOST_MC);
+				rows.push_back(MP_HOST_DLP);
+				rows.push_back(MP_JOIN_MC);
+				rows.push_back(MP_JOIN_DLP);
+				rows.push_back(MP_PLAYERS);
+			}
+			if (linkOn) rows.push_back(MP_STOP_LINK);
+			return rows;
+		}
+	}
+
+	struct Settings::MpUsbWait
+	{
+		enum State { CONNECTING, CONNECTED };
+		enum Role { ROLE_NONE, ROLE_HOST, ROLE_GUEST };
+		State state = CONNECTING;
+		Role role = ROLE_NONE;
+		bool dlp = false;
+		bool cancelling = false;
+		double startMs = 0;
+		double connectedMs = 0;
+		double bHoldStartMs = 0;
+		double nextFrameMs = 0;
+		std::string helperPath;
+		std::atomic<pid_t> childPid{ 0 };
+		std::atomic<bool> jobDone{ false };
+		std::mutex mu;
+		int exitCode = -1;
+		std::string stdoutStr;
+		std::string stderrStr;
+		std::thread workerThread;
+		std::thread cancelThread;
+
+		~MpUsbWait()
+		{
+			if (workerThread.joinable())
+			{
+				if (!jobDone.load())
+				{
+					touchUsbCancelFile();
+					pid_t p = childPid.load();
+					if (p > 0) kill(-p, SIGTERM);
+				}
+				workerThread.join();
+			}
+			if (cancelThread.joinable()) cancelThread.join();
+		}
+	};
+
+	bool Settings::mpUsbWaiting() const
+	{
+		return mpWait != nullptr;
+	}
+
+	void Settings::mpCancelWait()
+	{
+		mpWait.reset();
+	}
+
+	void Settings::startMpUsbAuto(bool dlp)
+	{
+		// Strictly prevent duplicate spawns while a wait is already active.
+		if (mpWait) return;
+		if (dlp && !mpBiosMissing.empty()) { mpBiosWarn = true; return; }
+		if (!hasCoreBinary())
+		{
+			message = "pixelado-core-bananads not found in /data/banana/mp/ or /usr/bin/.";
+			return;
+		}
+		if (!mpUsbFull)
+		{
+			message = "USB Cable requires g_ether/cdc_ether in the kernel (flash Track B BananaOS image).";
+			return;
+		}
+		const std::string helper = findHelper("mp-usb");
+		if (helper.empty())
+		{
+			message = "mp-usb helper script not found.";
+			return;
+		}
+
+		// Clear any stale cancel flag before starting a fresh auto-up session.
+		unlink("/run/banana/mp-usb/cancel");
+		message.clear();
+
+		auto w = std::make_shared<MpUsbWait>();
+		w->dlp = dlp;
+		w->helperPath = helper;
+		w->startMs = mpNowMs();
+		w->nextFrameMs = w->startMs + 50.0;
+		auto wake = wakeHost;
+		w->workerThread = std::thread([w, wake]()
+		{
+			std::string out, err;
+			const std::string timeoutArg = std::to_string(USB_AUTO_TIMEOUT_S);
+			int rc = spawnAndCapture(w->helperPath, "auto-up", timeoutArg.c_str(), &w->childPid, out, err);
+			{
+				std::lock_guard<std::mutex> l(w->mu);
+				w->exitCode = rc;
+				w->stdoutStr = std::move(out);
+				w->stderrStr = std::move(err);
+			}
+			w->jobDone.store(true);
+			if (wake) wake();
+		});
+		mpWait = std::move(w);
+	}
+
+	bool Settings::mpUpdate(double t)
+	{
+		if (!mpWait) return false;
+
+		if (mpWait->state == MpUsbWait::CONNECTING)
+		{
+			if (mpWait->jobDone.load())
+			{
+				if (mpWait->workerThread.joinable()) mpWait->workerThread.join();
+				int code = 1;
+				std::string out, err;
+				{
+					std::lock_guard<std::mutex> l(mpWait->mu);
+					code = mpWait->exitCode;
+					out = mpWait->stdoutStr;
+					err = mpWait->stderrStr;
+				}
+				if (code == 0)
+				{
+					const std::string first = firstNonEmptyLine(out);
+					MpUsbWait::Role role = MpUsbWait::ROLE_NONE;
+					if (first == "host" || first.rfind("host ", 0) == 0) role = MpUsbWait::ROLE_HOST;
+					else if (first == "guest" || first.rfind("guest ", 0) == 0) role = MpUsbWait::ROLE_GUEST;
+
+					if (role != MpUsbWait::ROLE_NONE)
+					{
+						mpWait->role = role;
+						mpWait->state = MpUsbWait::CONNECTED;
+						mpWait->connectedMs = t;
+						mpWait->bHoldStartMs = 0.0;
+						mpWait->nextFrameMs = t + 50.0;
+						return true;
+					}
+					mpWait.reset();
+					mpRefresh();
+					message = "Unexpected response from USB Cable helper.";
+					return true;
+				}
+
+				const bool wasCancel = mpWait->cancelling || code == 130;
+				mpWait.reset();
+				mpRefresh();
+				if (wasCancel)
+					message = "USB Cable connection cancelled.";
+				else if (code == 4)
+					message = "No USB cable detected (timed out). Check Green -> OTG and Blue -> DC/USB, then try again.";
+				else
+				{
+					std::string line = lastNonEmptyLine(err);
+					if (line.rfind("mp-usb: ", 0) == 0) line = line.substr(8);
+					message = line.empty() ? "USB Cable connection failed." : line;
+				}
+				return true;
+			}
+
+			// Hold B for ~1 second to cancel (rapid B taps never cancel).
+			if (!mpWait->cancelling && mpWait->bHoldStartMs > 0.0 && (t - mpWait->bHoldStartMs) >= USB_HOLD_CANCEL_MS)
+			{
+				mpWait->cancelling = true;
+				touchUsbCancelFile();
+				if (!mpWait->cancelThread.joinable())
+				{
+					std::string helper = mpWait->helperPath;
+					mpWait->cancelThread = std::thread([helper]()
+					{
+						std::string out, err;
+						spawnAndCapture(helper, "cancel", nullptr, nullptr, out, err);
+					});
+				}
+				mpWait->nextFrameMs = t + 50.0;
+				return true;
+			}
+
+			if (t >= mpWait->nextFrameMs)
+			{
+				mpWait->nextFrameMs = t + (mpWait->bHoldStartMs > 0.0 ? 33.0 : 66.0);
+				return true;
+			}
+			return false;
+		}
+
+		// WAIT_CONNECTED: brief confirmation banner, then launch run-nds-mp in detected role.
+		if ((t - mpWait->connectedMs) >= USB_LAUNCH_BANNER_MS)
+		{
+			const auto role = mpWait->role;
+			const bool dlp = mpWait->dlp;
+			mpWait.reset();
+			const std::string wifiLocal = (role == MpUsbWait::ROLE_HOST) ? "host" : "join:10.42.1.1";
+			const bool firmwareBoot = (role == MpUsbWait::ROLE_GUEST) && dlp;
+			if (mpStartSession(wifiLocal, firmwareBoot, true) == LAUNCH)
+				mpPendingLaunch = true;
+			return true;
+		}
+		if (t >= mpWait->nextFrameMs)
+		{
+			mpWait->nextFrameMs = t + 50.0;
+			return true;
+		}
+		return false;
+	}
+
+	int Settings::mpWake(double t) const
+	{
+		if (!mpWait) return -1;
+		return std::max(1, std::min(66, (int)(mpWait->nextFrameMs - t + 0.999)));
 	}
 
 	void Settings::mpRefresh()
@@ -214,32 +599,54 @@ namespace banana
 		if (mpMcIpIdx > (int)mpRecentIps.size()) mpMcIpIdx = 0;
 		if (mpDlpIpIdx > (int)mpRecentIps.size() + 1) mpDlpIpIdx = 0;
 
-		const int nRows = (stateActive(mpHotspotState) || stateActive(mpUsbState)) ? MP_MAX_ROWS : MP_STOP_LINK;
-		if (mpRow >= nRows) mpRow = nRows - 1;
+		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
+		const auto rows = visibleRows(mpTransport, linkOn);
+		const int nRows = (int)rows.size();
+		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
 		if (mpRow < mpTop) mpTop = mpRow;
 		if (mpRow >= mpTop + MP_VIS) mpTop = mpRow - MP_VIS + 1;
+		if (mpTop < 0) mpTop = 0;
 	}
 
 	void Settings::openMultiplayer()
 	{
+		mpCancelWait();
+		mpPendingLaunch = false;
 		mpRow = 0;
 		mpTop = 0;
 		mpBiosWarn = false;
 		mpPendingDlp = false;
 		message.clear();
 		mpRefresh();
-		// Auto-select transport matching any already-active link so switching games stays effortless.
-		if (stateActive(mpHotspotState)) mpTransport = TR_HOTSPOT;
-		else if (stateActive(mpUsbState)) mpTransport = TR_USB;
+		// Auto-select transport: active link wins; otherwise default to kid-proof USB Cable on Track B.
+		if (stateActive(mpHotspotState))
+		{
+			mpTransport = TR_HOTSPOT;
+			mpTransportInit = true;
+		}
+		else if (stateActive(mpUsbState))
+		{
+			mpTransport = TR_USB;
+			mpTransportInit = true;
+		}
+		else if (!mpTransportInit)
+		{
+			mpTransport = mpUsbFull ? TR_USB : TR_WIFI;
+			mpTransportInit = true;
+		}
+		mpIp = localIpv4(mpTransport == TR_USB);
+		// Land cursor directly on the single "USB Cable" button when in USB Cable transport.
+		mpRow = (mpTransport == TR_USB) ? 1 : 0;
+		mpTop = 0;
 		page = MULTIPLAYER;
 	}
 
 	Settings::Result Settings::mpStartSession(const std::string& wifiLocal, bool firmwareBoot, bool skipNetCheck)
 	{
-		mpRefresh();
+		if (!skipNetCheck) mpRefresh();
 		if (!skipNetCheck && mpIp.empty())
 		{
-			message = "Wi-Fi is not connected: connect in Settings > Network or switch Transport to Car Hotspot / USB-C Direct.";
+			message = "Wi-Fi is not connected: connect in Settings > Network or switch Transport to Car Hotspot / USB Cable.";
 			return MOVED;
 		}
 		if (!hasCoreBinary())
@@ -287,20 +694,46 @@ namespace banana
 		return mpStartSession("join:" + a, mpPendingDlp);
 	}
 
+	void Settings::releaseMultiplayer(Key k)
+	{
+		if (mpWait && k == Key::B && mpWait->bHoldStartMs > 0.0)
+		{
+			mpWait->bHoldStartMs = 0.0;
+			mpWait->nextFrameMs = mpNowMs();
+		}
+	}
+
 	Settings::Result Settings::pressMultiplayer(Key k)
 	{
+		// Strict button-mash lockout while USB auto-connect modal is active:
+		// swallow every input except tracking continuous Hold-B for ~1 second to cancel.
+		if (mpWait)
+		{
+			if (k == Key::B && mpWait->state == MpUsbWait::CONNECTING && !mpWait->cancelling && mpWait->bHoldStartMs <= 0.0)
+			{
+				mpWait->bHoldStartMs = mpNowMs();
+				mpWait->nextFrameMs = mpWait->bHoldStartMs;
+			}
+			return NONE;
+		}
+
 		if (mpBiosWarn)
 		{
 			if (k == Key::A || k == Key::B || k == Key::START) { mpBiosWarn = false; return MOVED; }
 			return NONE;
 		}
+
 		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
-		const int nRows = linkOn ? MP_MAX_ROWS : MP_STOP_LINK;
+		const auto rows = visibleRows(mpTransport, linkOn);
+		const int nRows = (int)rows.size();
+		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
+		const MpRow curRow = rows[mpRow];
 		const int mcN = (int)mpRecentIps.size() + 1;
 		const int dlpN = (int)mpRecentIps.size() + 2;
 
-		auto clampScroll = [&]()
+		auto clampScroll = [&](int total)
 		{
+			if (mpRow >= total) mpRow = std::max(0, total - 1);
 			if (mpRow < mpTop) mpTop = mpRow;
 			if (mpRow >= mpTop + MP_VIS) mpTop = mpRow - MP_VIS + 1;
 			if (mpTop < 0) mpTop = 0;
@@ -330,21 +763,6 @@ namespace banana
 				}
 				return mpStartSession("host", false, true);
 			}
-			if (mpTransport == TR_USB)
-			{
-				// Strictly USB Host (5V VBUS ON, no gadget). Peer must run USB Guest (Peripheral only).
-				std::string out;
-				if (mpUsbState.rfind("host ", 0) != 0)
-				{
-					if (runHelper("mp-usb", "host-up", out) != 0)
-					{
-						message = out.empty() ? "USB Host wait timed out: start Join (USB Guest) on the other handheld first." : out;
-						mpRefresh();
-						return MOVED;
-					}
-				}
-				return mpStartSession("host", false, true);
-			}
 			return NONE;
 		};
 
@@ -365,30 +783,10 @@ namespace banana
 				}
 				return mpStartSession("join:10.42.0.1", dlp, true);
 			}
-			if (mpTransport == TR_USB)
-			{
-				// Strictly USB Guest (Peripheral / g_ether ONLY, VBUS OFF).
-				std::string out;
-				if (mpUsbState.rfind("guest ", 0) != 0)
-				{
-					if (!mpUsbFull)
-					{
-						message = "USB Guest needs g_ether/cdc_ether in the kernel (flash Track B custom BananaOS image).";
-						return MOVED;
-					}
-					if (runHelper("mp-usb", "guest-up", out) != 0)
-					{
-						message = out.empty() ? "Failed to start USB Guest peripheral gadget." : out;
-						mpRefresh();
-						return MOVED;
-					}
-				}
-				return mpStartSession("join:10.42.1.1", dlp, true);
-			}
 			// Wi-Fi LAN: recent IP, Auto find (DLP), or keyboard IP entry.
 			if (mpIp.empty())
 			{
-				message = "Wi-Fi is not connected: connect in Settings > Network or switch Transport to Car Hotspot / USB-C Direct.";
+				message = "Wi-Fi is not connected: connect in Settings > Network or switch Transport to Car Hotspot / USB Cable.";
 				return MOVED;
 			}
 			if (!dlp)
@@ -436,30 +834,31 @@ namespace banana
 		case Key::UP: case Key::DOWN:
 			message.clear();
 			mpRow = (mpRow + (k == Key::UP ? nRows - 1 : 1)) % nRows;
-			clampScroll();
+			clampScroll(nRows);
 			return MOVED;
 		case Key::LEFT: case Key::RIGHT:
 		{
 			const int d = k == Key::LEFT ? -1 : 1;
 			message.clear();
-			if (mpRow == MP_TRANSPORT)
+			if (curRow == MP_TRANSPORT)
 			{
 				mpTransport = (mpTransport + d + TR_COUNT) % TR_COUNT;
 				mpIp = localIpv4(mpTransport == TR_USB);
+				clampScroll((int)visibleRows(mpTransport, linkOn).size());
 				return MOVED;
 			}
-			if (mpRow == MP_PLAYERS) { mpPlayersIdx = (mpPlayersIdx + d + MP_PLAYER_NUM) % MP_PLAYER_NUM; return MOVED; }
-			if (mpTransport == TR_WIFI && mpRow == MP_JOIN_MC) { mpMcIpIdx = (mpMcIpIdx + d + mcN) % mcN; return MOVED; }
-			if (mpTransport == TR_WIFI && mpRow == MP_JOIN_DLP) { mpDlpIpIdx = (mpDlpIpIdx + d + dlpN) % dlpN; return MOVED; }
+			if (curRow == MP_PLAYERS) { mpPlayersIdx = (mpPlayersIdx + d + MP_PLAYER_NUM) % MP_PLAYER_NUM; return MOVED; }
+			if (mpTransport == TR_WIFI && curRow == MP_JOIN_MC) { mpMcIpIdx = (mpMcIpIdx + d + mcN) % mcN; return MOVED; }
+			if (mpTransport == TR_WIFI && curRow == MP_JOIN_DLP) { mpDlpIpIdx = (mpDlpIpIdx + d + dlpN) % dlpN; return MOVED; }
 			return NONE;
 		}
 		case Key::Y:
 		{
-			if (mpTransport != TR_WIFI || (mpRow != MP_JOIN_MC && mpRow != MP_JOIN_DLP)) return NONE;
+			if (mpTransport != TR_WIFI || (curRow != MP_JOIN_MC && curRow != MP_JOIN_DLP)) return NONE;
 			mpRefresh();
-			if (mpRow == MP_JOIN_DLP && !mpBiosMissing.empty()) { mpBiosWarn = true; return MOVED; }
+			if (curRow == MP_JOIN_DLP && !mpBiosMissing.empty()) { mpBiosWarn = true; return MOVED; }
 			if (mpIp.empty()) { message = "Wi-Fi is not connected: connect in Settings > Network first."; return MOVED; }
-			mpPendingDlp = mpRow == MP_JOIN_DLP;
+			mpPendingDlp = curRow == MP_JOIN_DLP;
 			std::string pre = !mpRecentIps.empty() ? mpRecentIps[0] : subnetPrefix(mpIp);
 			startEntry(ENTRY_MP_IP, mpPendingDlp ? "Host IP (Download Play)" : "Host IP address",
 				mpPendingDlp ? "DS Download Play" : pgTitle, MULTIPLAYER, pre);
@@ -470,22 +869,38 @@ namespace banana
 		{
 			message.clear();
 			mpRefresh();
-			if (mpRow == MP_TRANSPORT)
+			const bool linkNow = stateActive(mpHotspotState) || stateActive(mpUsbState);
+			const auto rowsNow = visibleRows(mpTransport, linkNow);
+			if (mpRow >= (int)rowsNow.size()) mpRow = std::max(0, (int)rowsNow.size() - 1);
+			const MpRow rowNow = rowsNow[mpRow];
+
+			if (rowNow == MP_TRANSPORT)
 			{
 				mpTransport = (mpTransport + 1) % TR_COUNT;
 				mpIp = localIpv4(mpTransport == TR_USB);
+				clampScroll((int)visibleRows(mpTransport, linkNow).size());
 				return MOVED;
 			}
-			if (mpRow == MP_PLAYERS)
+			if (rowNow == MP_USB_AUTO)
+			{
+				startMpUsbAuto(false);
+				return MOVED;
+			}
+			if (rowNow == MP_USB_DLP)
+			{
+				startMpUsbAuto(true);
+				return MOVED;
+			}
+			if (rowNow == MP_PLAYERS)
 			{
 				mpPlayersIdx = (mpPlayersIdx + 1) % MP_PLAYER_NUM;
 				return MOVED;
 			}
-			if (mpRow == MP_HOST_MC) return launchHost(false);
-			if (mpRow == MP_HOST_DLP) return launchHost(true);
-			if (mpRow == MP_JOIN_MC) return launchJoin(false);
-			if (mpRow == MP_JOIN_DLP) return launchJoin(true);
-			if (mpRow == MP_STOP_LINK)
+			if (rowNow == MP_HOST_MC) return launchHost(false);
+			if (rowNow == MP_HOST_DLP) return launchHost(true);
+			if (rowNow == MP_JOIN_MC) return launchJoin(false);
+			if (rowNow == MP_JOIN_DLP) return launchJoin(true);
+			if (rowNow == MP_STOP_LINK)
 			{
 				std::string out;
 				if (stateActive(mpHotspotState)) runHelper("mp-hotspot", "down", out);
@@ -511,26 +926,33 @@ namespace banana
 	Settings::Result Settings::touchMultiplayer(float cx, float cy)
 	{
 		(void)cx; (void)cy;
+		// Strict lockout while waiting modal is active: swallow all touches.
+		if (mpWait) return NONE;
 		if (mpBiosWarn)
 		{
 			if (downY >= 418 && downY <= 466) return pressMultiplayer(Key::B);
 			if (downY >= 170 && downY <= 310) return pressMultiplayer(Key::A);
 			return NONE;
 		}
+		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
+		const auto rows = visibleRows(mpTransport, linkOn);
+		const int nRows = (int)rows.size();
+		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
+		const MpRow curRow = rows[mpRow];
+
 		if (downY >= 418 && downY <= 466)
 		{
-			if (mpTransport == TR_WIFI && (mpRow == MP_JOIN_MC || mpRow == MP_JOIN_DLP) && downX >= 220 && downX <= 420)
+			if (mpTransport == TR_WIFI && (curRow == MP_JOIN_MC || curRow == MP_JOIN_DLP) && downX >= 220 && downX <= 420)
 				return pressMultiplayer(Key::Y);
 			return pressMultiplayer(downX < 320 ? Key::B : Key::A);
 		}
-		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
-		const int nRows = linkOn ? MP_MAX_ROWS : MP_STOP_LINK;
 		for (int i = 0; i < MP_VIS && mpTop + i < nRows; i++)
 		{
-			const int r = mpTop + i;
+			const int idx = mpTop + i;
+			const MpRow r = rows[idx];
 			const float ry = 82 + i * 64;
 			if (downY < ry || downY > ry + 56) continue;
-			if (r != mpRow) { mpRow = r; message.clear(); return MOVED; }
+			if (idx != mpRow) { mpRow = idx; message.clear(); return MOVED; }
 			if (r == MP_TRANSPORT || r == MP_PLAYERS) return pressMultiplayer(downX < 320 ? Key::LEFT : Key::RIGHT);
 			if (mpTransport == TR_WIFI && (r == MP_JOIN_MC || r == MP_JOIN_DLP) && downX >= 340 && downX <= 586)
 				return pressMultiplayer(downX < 460 ? Key::LEFT : Key::RIGHT);
@@ -539,8 +961,177 @@ namespace banana
 		return NONE;
 	}
 
+	void Settings::renderMpUsbModal()
+	{
+		SPal p = pal(light);
+		const double t = mpNowMs();
+		const double elapsed = std::max(0.0, t - mpWait->startMs);
+		const Color greenCol = Color::hex(0x6ad07a);
+		const Color blueCol = Color::hex(0x4ea3ff);
+		const Color warnCol = Color::hex(0xff8a96);
+		const Color amberCol = light ? Color::hex(0xb86b00) : Color::hex(0xffc95c);
+
+		auto drawCentered = [&](const std::string& s, bool medium, float size, float y, float maxW, const Color& c)
+		{
+			float sz = size;
+			float w = text(s, medium, sz, 0, 0, c, false, 0, true);
+			while (w > maxW && sz > 14.0f)
+			{
+				sz -= 1.5f;
+				w = text(s, medium, sz, 0, 0, c, false, 0, true);
+			}
+			std::string shown = w > maxW ? fit(s, medium, sz, maxW) : s;
+			w = text(shown, medium, sz, 0, 0, c, false, 0, true);
+			text(shown, medium, sz, 320.0f - w / 2.0f, y, c);
+		};
+
+		// ---- Top screen (Screen 0): Full-screen waiting status + animated spinner ----
+		beginScreen(0);
+		box("screen", false, 0, 0, 640, 480);
+		box("hero", false, 24, 24, 592, 432);
+
+		{
+			const std::string tag = mpWait->dlp ? "USB DOWNLOAD PLAY" : "USB CABLE MULTIPLAYER";
+			const float tw = text(tag, true, 16, 0, 0, p.muted, true, 1.4f, true);
+			text(tag, true, 16, 320.0f - tw / 2.0f, 48, p.muted, true, 1.4f);
+		}
+		{
+			AsNamed named(*this);
+			drawCentered(pgTitle, true, 22, 74, 540, p.ink);
+		}
+
+		// Animated 8-dot circular spinner centered at (320, 174).
+		const int head = ((int)(elapsed / 100.0)) % 8;
+		const float cx = 320.0f, cy = 174.0f, rad = 32.0f;
+		for (int i = 0; i < 8; i++)
+		{
+			const double ang = (double)i * (3.14159265358979323846 / 4.0) - 1.5707963267948966;
+			const float dx = cx + (float)std::cos(ang) * rad;
+			const float dy = cy + (float)std::sin(ang) * rad;
+			Color dc = p.line;
+			float sz = 8.0f;
+			if (mpWait->state == MpUsbWait::CONNECTED)
+			{
+				dc = greenCol;
+				sz = 10.0f;
+			}
+			else if (mpWait->cancelling)
+			{
+				dc = ((i + head) % 2 == 0) ? warnCol : p.muted;
+				sz = 9.0f;
+			}
+			else
+			{
+				const int dist = (head - i + 8) % 8;
+				if (dist == 0) { dc = p.accent; sz = 12.0f; }
+				else if (dist == 1) { dc = p.ink; sz = 10.0f; }
+				else if (dist == 2) { dc = p.muted; sz = 9.0f; }
+			}
+			be->fill(X(dx - sz / 2.0f), X(dy - sz / 2.0f), X(sz), X(sz), dc);
+		}
+
+		if (mpWait->state == MpUsbWait::CONNECTED)
+		{
+			const std::string connText = (mpWait->role == MpUsbWait::ROLE_HOST)
+				? "Connected as Player 1 (Host) \xe2\x80\x94 Launching..."
+				: "Connected as Player 2 (Guest) \xe2\x80\x94 Launching...";
+			drawCentered(connText, true, 22, 240, 548, greenCol);
+			drawCentered("Starting DS multiplayer...", false, 18, 294, 520, p.muted);
+		}
+		else if (mpWait->cancelling)
+		{
+			drawCentered("Cancelling...", true, 26, 240, 540, warnCol);
+			drawCentered("Resetting USB link...", false, 18, 294, 520, p.muted);
+		}
+		else
+		{
+			drawCentered("Waiting for USB Cable...", true, 26, 236, 540, p.ink);
+			if (elapsed < USB_HINT_DELAY_MS)
+			{
+				box("slot", false, 72, 286, 496, 56);
+				drawCentered("Green -> OTG  |  Blue -> DC/USB", true, 20, 302, 472, p.accent);
+			}
+			else
+			{
+				box("slot", false, 48, 282, 544, 72);
+				wrapped("No cable detected yet \xe2\x80\x94 check Green -> OTG and Blue -> DC/USB", 18, 66, 294, 508, 3, amberCol);
+			}
+
+			const int sec = std::min(USB_AUTO_TIMEOUT_S, (int)(elapsed / 1000.0));
+			char timerBuf[32];
+			snprintf(timerBuf, sizeof(timerBuf), "%ds / %ds", sec, USB_AUTO_TIMEOUT_S);
+			text("Hold B to Cancel", true, 18, 56, 398, p.muted);
+			const float tw = text(timerBuf, true, 18, 0, 0, p.muted, false, 0, true);
+			text(timerBuf, true, 18, 584.0f - tw, 398, p.muted);
+		}
+		be->endScreen();
+
+		// ---- Bottom screen (Screen 1): Color-coded port guide + Hold-B progress bar (mash lockout) ----
+		beginScreen(1);
+		box("screen", false, 0, 0, 640, 480);
+		box("hero", false, 24, 24, 592, 432);
+
+		drawCentered("Connect the USB-C Cable", true, 24, 48, 540, p.ink);
+
+		// Left card: Green -> OTG (Player 1 / Host)
+		box("slot", false, 48, 102, 256, 150);
+		be->fill(X(54), X(108), X(244), X(10), greenCol);
+		{
+			const float w1 = text("Green -> OTG", true, 21, 0, 0, greenCol, false, 0, true);
+			text("Green -> OTG", true, 21, 176.0f - w1 / 2.0f, 134, greenCol);
+			const float w2 = text("Player 1 (Host)", true, 18, 0, 0, p.ink, false, 0, true);
+			text("Player 1 (Host)", true, 18, 176.0f - w2 / 2.0f, 174, p.ink);
+			const float w3 = text("OTG port", false, 16, 0, 0, p.muted, false, 0, true);
+			text("OTG port", false, 16, 176.0f - w3 / 2.0f, 208, p.muted);
+		}
+
+		// Right card: Blue -> DC/USB (Player 2 / Guest)
+		box("slot", false, 336, 102, 256, 150);
+		be->fill(X(342), X(108), X(244), X(10), blueCol);
+		{
+			const float w1 = text("Blue -> DC/USB", true, 21, 0, 0, blueCol, false, 0, true);
+			text("Blue -> DC/USB", true, 21, 464.0f - w1 / 2.0f, 134, blueCol);
+			const float w2 = text("Player 2 (Guest)", true, 18, 0, 0, p.ink, false, 0, true);
+			text("Player 2 (Guest)", true, 18, 464.0f - w2 / 2.0f, 174, p.ink);
+			const float w3 = text("DC/USB port", false, 16, 0, 0, p.muted, false, 0, true);
+			text("DC/USB port", false, 16, 464.0f - w3 / 2.0f, 208, p.muted);
+		}
+
+		drawCentered("Never plug OTG into OTG.", false, 17, 274, 540, p.muted);
+
+		if (mpWait->state == MpUsbWait::CONNECTED)
+		{
+			const std::string roleMsg = (mpWait->role == MpUsbWait::ROLE_HOST)
+				? "Player 1 (Host) ready — launching!"
+				: "Player 2 (Guest) ready — launching!";
+			drawCentered(roleMsg, true, 20, 356, 520, greenCol);
+			meter(120, 396, 400, 1.0);
+		}
+		else if (mpWait->cancelling)
+		{
+			drawCentered("Cancelling...", true, 20, 356, 520, warnCol);
+			meter(120, 396, 400, 1.0);
+		}
+		else
+		{
+			const double holdFrac = mpWait->bHoldStartMs > 0.0
+				? std::min(1.0, std::max(0.0, (t - mpWait->bHoldStartMs) / USB_HOLD_CANCEL_MS))
+				: 0.0;
+			const std::string holdLabel = holdFrac > 0.0 ? "Keep holding B to Cancel..." : "Hold B to Cancel";
+			drawCentered(holdLabel, true, 20, 356, 520, holdFrac > 0.0 ? warnCol : p.ink);
+			meter(120, 396, 400, holdFrac);
+		}
+		be->endScreen();
+	}
+
 	void Settings::renderMultiplayer()
 	{
+		if (mpWait)
+		{
+			renderMpUsbModal();
+			return;
+		}
+
 		SPal p = pal(light);
 		const Color warnCol = Color::hex(0xff8a96);
 
@@ -574,49 +1165,53 @@ namespace banana
 		}
 
 		const bool linkOn = stateActive(mpHotspotState) || stateActive(mpUsbState);
-		const int nRows = linkOn ? MP_MAX_ROWS : MP_STOP_LINK;
+		const auto rows = visibleRows(mpTransport, linkOn);
+		const int nRows = (int)rows.size();
+		if (mpRow >= nRows) mpRow = std::max(0, nRows - 1);
+		const MpRow curRow = rows[mpRow];
 
-		auto rowLabel = [&](int r) -> const char*
+		auto rowLabel = [&](MpRow r) -> const char*
 		{
 			switch (r)
 			{
 			case MP_TRANSPORT: return "Transport";
-			case MP_HOST_MC: return mpTransport == TR_USB ? "Host Multi-Card (USB Host)" : "Host Multi-Card";
-			case MP_HOST_DLP: return mpTransport == TR_USB ? "Host DLP (USB Host)" : "Host Download Play";
-			case MP_JOIN_MC: return mpTransport == TR_USB ? "Join Multi-Card (USB Guest)" : "Join Multi-Card";
-			case MP_JOIN_DLP: return mpTransport == TR_USB ? "Join DLP (USB Guest)" : "Join Download Play";
+			case MP_USB_AUTO: return "USB Cable";
+			case MP_USB_DLP: return "USB Download Play";
+			case MP_HOST_MC: return "Host Multi-Card";
+			case MP_HOST_DLP: return "Host Download Play";
+			case MP_JOIN_MC: return "Join Multi-Card";
+			case MP_JOIN_DLP: return "Join Download Play";
 			case MP_PLAYERS: return "Max players";
-			case MP_STOP_LINK: return stateActive(mpHotspotState) ? "Stop Hotspot / Restore Wi-Fi" : "Stop USB-C Link";
+			case MP_STOP_LINK: return stateActive(mpHotspotState) ? "Stop Hotspot / Restore Wi-Fi" : "Stop USB Cable Link";
 			default: return "";
 			}
 		};
 
-		auto rowValue = [&](int r) -> std::string
+		auto rowValue = [&](MpRow r) -> std::string
 		{
 			switch (r)
 			{
 			case MP_TRANSPORT: return transportName(mpTransport);
+			case MP_USB_AUTO:
+				return mpUsbFull ? "Play (Auto)" : "Track B kernel";
+			case MP_USB_DLP:
+				if (!mpBiosMissing.empty()) return "BIOS missing";
+				return mpUsbFull ? "Play (Auto)" : "Track B kernel";
 			case MP_HOST_MC:
 				if (mpTransport == TR_HOTSPOT)
 					return mpHotspotState.rfind("host ", 0) == 0 ? "AP 10.42.0.1" : (mpHotspotAvail ? "Start AP" : "Needs hostapd");
-				if (mpTransport == TR_USB)
-					return mpUsbState.rfind("host ", 0) == 0 ? "10.42.1.1" : "5V VBUS ON";
 				return mpIp.empty() ? "No Wi-Fi" : mpIp;
 			case MP_HOST_DLP:
 				if (!mpBiosMissing.empty()) return "BIOS missing";
 				if (mpTransport == TR_HOTSPOT)
 					return mpHotspotState.rfind("host ", 0) == 0 ? "AP 10.42.0.1" : (mpHotspotAvail ? "Start AP" : "Needs hostapd");
-				if (mpTransport == TR_USB)
-					return mpUsbState.rfind("host ", 0) == 0 ? "10.42.1.1" : "5V VBUS ON";
 				return mpIp.empty() ? "No Wi-Fi" : mpIp;
 			case MP_JOIN_MC:
 				if (mpTransport == TR_HOTSPOT) return "Auto (BananaDS-MP)";
-				if (mpTransport == TR_USB) return mpUsbFull ? "Peripheral (No VBUS)" : "Track B kernel";
 				return mpMcIpIdx < (int)mpRecentIps.size() ? mpRecentIps[mpMcIpIdx] : "Enter IP...";
 			case MP_JOIN_DLP:
 				if (!mpBiosMissing.empty()) return "BIOS missing";
 				if (mpTransport == TR_HOTSPOT) return "Auto (BananaDS-MP)";
-				if (mpTransport == TR_USB) return mpUsbFull ? "Peripheral (No VBUS)" : "Track B kernel";
 				if (mpDlpIpIdx == 0) return "Auto find";
 				return mpDlpIpIdx <= (int)mpRecentIps.size() ? mpRecentIps[mpDlpIpIdx - 1] : "Enter IP...";
 			case MP_PLAYERS:
@@ -627,7 +1222,7 @@ namespace banana
 			}
 		};
 
-		auto rowHelp = [&](int r) -> std::string
+		auto rowHelp = [&](MpRow r) -> std::string
 		{
 			if (!message.empty()) return message;
 			switch (r)
@@ -637,41 +1232,39 @@ namespace banana
 					return "Wi-Fi LAN: both handhelds connect to the same router or phone hotspot. Fast-forward is locked and menu pause syncs automatically.";
 				if (mpTransport == TR_HOTSPOT)
 					return "Car Hotspot (routerless): Host creates a 2.4 GHz WPA2 hotspot (BananaDS-MP on 10.42.0.1) via hostapd + udhcpd; Guest auto-connects with zero IP typing.";
-				return "USB-C Direct: wired sub-1ms link (10.42.1.1 <-> 10.42.1.2). IMPORTANT: pick Join (USB Guest, VBUS OFF) on one handheld FIRST, then Host (USB Host, 5V VBUS ON) on the other.";
+				return "USB Cable: plug Green into OTG (Player 1) and Blue into DC/USB (Player 2), then press A on USB Cable on both handhelds. Roles are detected automatically.";
+			case MP_USB_AUTO:
+				return "One-button USB Cable play! Plug Green -> OTG and Blue -> DC/USB, then press A on both handhelds. Player 1 (Host) and Player 2 (Guest) are chosen automatically.";
+			case MP_USB_DLP:
+				if (!mpBiosMissing.empty())
+					return "Missing in " + biosDir() + ": " + mpBiosMissing + ". Press A for details.";
+				return "Single-card DS Download Play over USB Cable. Green (OTG) automatically hosts the game while Blue (DC/USB) automatically boots the DS menu.";
 			case MP_HOST_MC:
 				if (mpTransport == TR_HOTSPOT)
 					return "Starts AP 'BananaDS-MP' (10.42.0.1) and hosts this game. Guests choose Car Hotspot > Join Multi-Card.";
-				if (mpTransport == TR_USB)
-					return "USB HOST (5V VBUS ON): ONLY choose Host on ONE handheld! Start Join (USB Guest) on the other handheld first, connect the USB-C cable, then press A here.";
 				return mpIp.empty()
-					? "Connect both handhelds to the same Wi-Fi network in Settings > Network, or switch Transport to Car Hotspot / USB-C Direct."
+					? "Connect both handhelds to the same Wi-Fi network in Settings > Network, or switch Transport to Car Hotspot / USB Cable."
 					: "Hosts this game on " + mpIp + " (UDP 7063-7065). Share this IP with peers, then open Wireless Multi-Card inside the game.";
 			case MP_HOST_DLP:
 				if (!mpBiosMissing.empty())
 					return "Missing in " + biosDir() + ": " + mpBiosMissing + ". Press A for details.";
 				if (mpTransport == TR_HOTSPOT)
 					return "Starts AP 'BananaDS-MP' (10.42.0.1) and hosts DS Download Play. Guests choose Car Hotspot > Join Download Play.";
-				if (mpTransport == TR_USB)
-					return "USB HOST (5V VBUS ON): ONLY choose Host on ONE handheld! Start Join Download Play (USB Guest) on the peer first, then press A here.";
 				return "Hosts DS Download Play on " + mpIp + ". Open Single-Card / Download Play inside the game while guests choose Join Download Play.";
 			case MP_JOIN_MC:
 				if (mpTransport == TR_HOTSPOT)
 					return "Joins the host's 'BananaDS-MP' hotspot automatically via DHCP and connects to 10.42.0.1 (start Host first).";
-				if (mpTransport == TR_USB)
-					return "USB GUEST (Peripheral / g_ether ONLY, VBUS OFF): safe to start FIRST before the Host enables 5V VBUS. Connects automatically to 10.42.1.1.";
 				return "Joins a Multi-Card host on Wi-Fi LAN. Use Left/Right for recent IPs, Y to type a new IP, or A to launch.";
 			case MP_JOIN_DLP:
 				if (!mpBiosMissing.empty())
 					return "Missing in " + biosDir() + ": " + mpBiosMissing + ". Press A for details.";
 				if (mpTransport == TR_HOTSPOT)
 					return "Connects to 'BananaDS-MP' and boots the real DS menu (@firmware) joined to 10.42.0.1, then tap DS Download Play.";
-				if (mpTransport == TR_USB)
-					return "USB GUEST (Peripheral ONLY, VBUS OFF): boots the real DS menu (@firmware) over USB-C and connects to 10.42.1.1. Start this BEFORE Host.";
 				return "Boots the real DS menu (@firmware, empty cart slot) to receive Download Play. Pick Auto find, a recent IP, or Enter IP....";
 			case MP_PLAYERS:
 				return "Maximum consoles allowed in a hosted LAN session (2, 3, 4, or 8). Applies to Host Multi-Card and Host Download Play.";
 			case MP_STOP_LINK:
-				return "Stops the active Car Hotspot or USB-C Direct link and restores your normal BananaOS Wi-Fi connection.";
+				return "Stops the active Car Hotspot or USB Cable link and restores your normal BananaOS Wi-Fi connection.";
 			default: return "";
 			}
 		};
@@ -686,9 +1279,9 @@ namespace banana
 		}
 		else if (mpTransport == TR_USB)
 		{
-			if (mpUsbState.rfind("host ", 0) == 0) statusLine = "USB Host active (5V VBUS ON): 10.42.1.1";
-			else if (mpUsbState.rfind("guest ", 0) == 0) statusLine = "USB Guest active (No VBUS): 10.42.1.2";
-			else { statusLine = mpUsbFull ? "USB-C Direct ready (Host vs Guest)" : "USB Host ready; Guest needs Track B kernel"; statusCol = mpUsbFull ? p.accent : warnCol; }
+			if (mpUsbState.rfind("host ", 0) == 0) statusLine = "USB Cable active: Player 1 (Host) 10.42.1.1";
+			else if (mpUsbState.rfind("guest ", 0) == 0) statusLine = "USB Cable active: Player 2 (Guest) 10.42.1.2";
+			else { statusLine = mpUsbFull ? "USB Cable ready (Green -> OTG | Blue -> DC/USB)" : "USB Cable needs Track B kernel"; statusCol = mpUsbFull ? p.accent : warnCol; }
 		}
 		else
 		{
@@ -715,7 +1308,7 @@ namespace banana
 			textFit(src, false, 17, HELP_X, HELP_TOP, HELP_W, p.muted, true);
 			helpTop += 30;
 		}
-		helpText(rowHelp(mpRow), helpTop, HELP_BOTTOM, !message.empty() ? warnCol : p.muted);
+		helpText(rowHelp(curRow), helpTop, HELP_BOTTOM, !message.empty() ? warnCol : p.muted);
 		be->endScreen();
 
 		beginScreen(1);
@@ -724,8 +1317,9 @@ namespace banana
 		text("Multiplayer", true, 22, 38, 28, p.ink);
 		for (int i = 0; i < MP_VIS && mpTop + i < nRows; i++)
 		{
-			const int r = mpTop + i;
-			const bool on = r == mpRow;
+			const int idx = mpTop + i;
+			const MpRow r = rows[idx];
+			const bool on = idx == mpRow;
 			const float y = 82 + i * 64;
 			box(on ? "pick" : "slot", on, 18, y, 604, 56);
 			Color c = on ? p.onPick : p.muted;
@@ -747,17 +1341,19 @@ namespace banana
 		}
 		const float bw = faceWidth("B", "Back");
 		face("B", "Back", 18, bw);
-		if (mpTransport == TR_WIFI && (mpRow == MP_JOIN_MC || (mpRow == MP_JOIN_DLP && mpBiosMissing.empty())))
+		if (mpTransport == TR_WIFI && (curRow == MP_JOIN_MC || (curRow == MP_JOIN_DLP && mpBiosMissing.empty())))
 		{
 			const float yw = faceWidth("Y", "Type IP");
 			face("Y", "Type IP", 320 - yw / 2.0f, yw);
 		}
-		const char* act = (mpRow == MP_TRANSPORT || mpRow == MP_PLAYERS) ? "Change"
-			: mpRow == MP_STOP_LINK ? "Stop"
-			: (mpRow == MP_HOST_DLP || mpRow == MP_JOIN_DLP) && !mpBiosMissing.empty() ? "Details"
-			: mpTransport == TR_WIFI && ((mpRow == MP_JOIN_MC && mpMcIpIdx >= (int)mpRecentIps.size())
-				|| (mpRow == MP_JOIN_DLP && mpDlpIpIdx > (int)mpRecentIps.size())) ? "Type IP"
-			: (mpRow == MP_HOST_MC || mpRow == MP_HOST_DLP) ? "Host" : "Join";
+		const char* act = (curRow == MP_TRANSPORT || curRow == MP_PLAYERS) ? "Change"
+			: curRow == MP_STOP_LINK ? "Stop"
+			: (curRow == MP_USB_AUTO) ? "Connect"
+			: (curRow == MP_USB_DLP) ? (!mpBiosMissing.empty() ? "Details" : "Connect")
+			: (curRow == MP_HOST_DLP || curRow == MP_JOIN_DLP) && !mpBiosMissing.empty() ? "Details"
+			: mpTransport == TR_WIFI && ((curRow == MP_JOIN_MC && mpMcIpIdx >= (int)mpRecentIps.size())
+				|| (curRow == MP_JOIN_DLP && mpDlpIpIdx > (int)mpRecentIps.size())) ? "Type IP"
+			: (curRow == MP_HOST_MC || curRow == MP_HOST_DLP) ? "Host" : "Join";
 		const float aw = faceWidth("A", act);
 		face("A", act, 622 - aw, aw);
 		be->endScreen();

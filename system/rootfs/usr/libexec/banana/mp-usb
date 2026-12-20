@@ -1,24 +1,39 @@
 #!/bin/sh
 # USB-C Direct point-to-point networking for DS Multiplayer (g_ether / ConfigFS ECM <-> cdc_ether).
-# Strictly separates USB Host (5V VBUS ON, cdc_ether host driver, NO gadget) from USB Guest
-# (Peripheral/g_ether ONLY, VBUS OFF) so two connected handhelds NEVER drive 5V simultaneously.
-#   mp-usb available          prints: full (host+guest ready) | host-only (stock kernel lacks g_ether)
-#   mp-usb host-up            force USB Host role (VBUS ON), wait for peer cdc_ether, assign 10.42.1.1/24
-#   mp-usb guest-up           force USB Device role (VBUS OFF), load g_ether/ECM, assign 10.42.1.2/24
-#   mp-usb down               tear down USB link, unload gadget, restore idle OTG role
+# Verified rgds-plus hardware map:
+#   OTG    (Green) = fd800000.usb (ehci-platform, always-on USB 2.0 Host, 4.7V otg_switch)
+#   DC/USB (Blue)  = fcc00000.usb (dwc3-gadget, g_ether Device / charging)
+# Commands:
+#   mp-usb available          prints: full (host+guest ready) | host-only
+#   mp-usb auto-up [timeout]  auto-detect Host (OTG) vs Guest (DC/USB), default 60s
+#   mp-usb cancel             cancel an in-progress auto-up and tear down cleanly
+#   mp-usb host-up            wait for peer cdc_ether on Host port, assign 10.42.1.1/24
+#   mp-usb guest-up           load g_ether/ECM gadget on Device port, assign 10.42.1.2/24
+#   mp-usb down               tear down USB link and unload gadget
 #   mp-usb status             print: off | host 10.42.1.1 <if> | guest 10.42.1.2 10.42.1.1 <if>
 
 STATE_DIR=/run/banana/mp-usb
 STATE=$STATE_DIR/state
+CANCEL_FILE=$STATE_DIR/cancel
+AUTO_PID=$STATE_DIR/auto.pid
 HOST_IP=10.42.1.1
 GUEST_IP=10.42.1.2
 GADGET_DIR=/sys/kernel/config/usb_gadget/banana_mp
+
+has_dedicated_host_port() {
+    [ -d /sys/bus/platform/devices/fd800000.usb ] || [ -d /sys/devices/platform/fd800000.usb ]
+}
 
 set_usb_role() {
     want=$1
     for r in /sys/class/usb_role/*/role; do
         if [ -w "$r" ]; then
-            echo "$want" > "$r" 2>/dev/null && return 0
+            cur=$(tr -d ' \t\r\n' < "$r" 2>/dev/null || true)
+            [ "$cur" = "$want" ] && return 0
+            if echo "$want" > "$r" 2>/dev/null; then
+                sleep 0.5
+                return 0
+            fi
         fi
     done
     # Fallback: DWC3 debugfs mode (host | device | otg) if debugfs is mounted.
@@ -26,10 +41,23 @@ set_usb_role() {
         if [ -w "$m" ]; then
             val=$want
             [ "$val" = none ] && val=device
-            echo "$val" > "$m" 2>/dev/null && return 0
+            cur=$(tr -d ' \t\r\n' < "$m" 2>/dev/null || true)
+            [ "$cur" = "$val" ] && return 0
+            if echo "$val" > "$m" 2>/dev/null; then
+                sleep 0.5
+                return 0
+            fi
         fi
     done
     return 1
+}
+
+ep0out_err_count() {
+    cnt=$(dmesg 2>/dev/null | grep -c 'failed to enable ep0out' || true)
+    case "$cnt" in
+        ''|*[!0-9]*) echo 0 ;;
+        *) echo "$cnt" ;;
+    esac
 }
 
 has_g_ether() {
@@ -38,7 +66,7 @@ has_g_ether() {
     for f in "/lib/modules/$kver"/kernel/drivers/usb/gadget/legacy/g_ether.ko*; do
         [ -f "$f" ] && return 0
     done
-    modinfo g_ether >/dev/null 2>&1 && return 0
+    [ -r "/lib/modules/$kver/modules.builtin" ] && grep -q 'g_ether\.ko' "/lib/modules/$kver/modules.builtin" 2>/dev/null && return 0
     return 1
 }
 
@@ -50,25 +78,71 @@ has_configfs_ecm() {
     for f in "/lib/modules/$kver"/kernel/drivers/usb/gadget/function/usb_f_ecm.ko*; do
         [ -f "$f" ] && return 0
     done
-    modinfo usb_f_ecm >/dev/null 2>&1 && return 0
+    [ -r "/lib/modules/$kver/modules.builtin" ] && grep -q 'usb_f_ecm\.ko' "/lib/modules/$kver/modules.builtin" 2>/dev/null && return 0
     return 1
 }
 
-find_usb_net_if() {
-    # Prefer usb0; otherwise any netdev bound to cdc_ether, cdc_ncm, or g_ether/u_ether.
-    [ -d /sys/class/net/usb0 ] && { echo usb0; return 0; }
+# Match ONLY incoming USB host-side peer interfaces (never local g_ether usb0).
+find_host_peer_if() {
     for d in /sys/class/net/*; do
+        [ -d "$d" ] || continue
         n=${d##*/}
-        case "$n" in lo|wlan*) continue ;; esac
+        case "$n" in lo|wlan*|sit*) continue ;; esac
         drv=$(readlink "$d/device/driver" 2>/dev/null || true)
         case "$drv" in
-            */cdc_ether|*/cdc_ncm|*/rndis_host|*/g_ether|*/usb_f_ecm)
+            */cdc_ether|*/cdc_ncm|*/rndis_host)
                 echo "$n"
                 return 0
                 ;;
         esac
     done
     return 1
+}
+
+# Match ONLY the local gadget interface (g_ether / u_ether / usb_f_ecm / fcc00000.usb).
+find_gadget_if() {
+    for d in /sys/class/net/*; do
+        [ -d "$d" ] || continue
+        n=${d##*/}
+        case "$n" in lo|wlan*|sit*) continue ;; esac
+        drv=$(readlink "$d/device/driver" 2>/dev/null || true)
+        case "$drv" in
+            */cdc_ether|*/cdc_ncm|*/rndis_host) continue ;;
+            */g_ether|*/u_ether|*/usb_f_ecm)
+                echo "$n"
+                return 0
+                ;;
+        esac
+        devpath=$(cd "$d/device" 2>/dev/null && pwd -P || true)
+        case "$devpath" in
+            *fcc00000.usb*|*gadget*)
+                echo "$n"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+udc_configured() {
+    for st in /sys/class/udc/*/state; do
+        [ -r "$st" ] || continue
+        val=$(cat "$st" 2>/dev/null || true)
+        [ "$val" = "configured" ] && return 0
+    done
+    return 1
+}
+
+now_sec() {
+    if [ -r /proc/uptime ]; then
+        u=$(cat /proc/uptime 2>/dev/null || true)
+        u=${u%%.*}
+        case "$u" in
+            ''|*[!0-9]*) ;;
+            *) echo "$u"; return 0 ;;
+        esac
+    fi
+    date +%s 2>/dev/null || echo 0
 }
 
 teardown_configfs_gadget() {
@@ -82,9 +156,24 @@ teardown_configfs_gadget() {
     rmdir "$GADGET_DIR" 2>/dev/null || :
 }
 
+unload_gadget() {
+    gif=$(find_gadget_if 2>/dev/null || true)
+    if [ -n "$gif" ] && [ -d "/sys/class/net/$gif" ]; then
+        ip route del 255.255.255.255 dev "$gif" 2>/dev/null || :
+        ip addr flush dev "$gif" 2>/dev/null || :
+        ip link set "$gif" down 2>/dev/null || :
+    fi
+    teardown_configfs_gadget
+    if [ -d /sys/module/g_ether ]; then
+        if modprobe -r g_ether 2>/dev/null; then
+            sleep 0.25
+        fi
+    fi
+}
+
 # Deterministic locally-administered MACs derived from /etc/machine-id so peers never collide.
 gen_macs() {
-    mid=$(cat /etc/machine-id 2>/dev/null | tr -cd '0-9a-fA-F' | head -c 12)
+    mid=$(tr -cd '0-9a-fA-F' < /etc/machine-id 2>/dev/null | head -c 12)
     [ ${#mid} -ge 8 ] || mid="425501020304"
     b1=$(echo "$mid" | cut -c1-2)
     b2=$(echo "$mid" | cut -c3-4)
@@ -94,6 +183,76 @@ gen_macs() {
     DEV_MAC="06:42:$b1:$b2:$b3:$b4"
 }
 
+load_gadget() {
+    set_usb_role device || :
+    gen_macs
+
+    if has_g_ether; then
+        attempt=0
+        while [ "$attempt" -le 2 ]; do
+            before_err=$(ep0out_err_count)
+            if modprobe g_ether "host_addr=$HOST_MAC" "dev_addr=$DEV_MAC" 2>"$STATE_DIR/modprobe.log"; then
+                sleep 0.15
+                after_err=$(ep0out_err_count)
+                if [ "$after_err" -le "$before_err" ]; then
+                    return 0
+                fi
+                modprobe -r g_ether 2>/dev/null || :
+                if [ "$attempt" -lt 2 ]; then
+                    sleep 0.6
+                    attempt=$((attempt + 1))
+                    continue
+                fi
+                echo "mp-usb: dwc3 failed to enable ep0out after retries" >&2
+                return 1
+            fi
+            if [ "$attempt" -lt 2 ]; then
+                modprobe -r g_ether 2>/dev/null || :
+                sleep 0.6
+                attempt=$((attempt + 1))
+                continue
+            fi
+            echo "mp-usb: failed to load g_ether ($(cat "$STATE_DIR/modprobe.log" 2>/dev/null))" >&2
+            return 1
+        done
+        return 1
+    fi
+
+    [ -d /sys/kernel/config/usb_gadget ] || mount -t configfs none /sys/kernel/config 2>/dev/null || :
+    modprobe usb_f_ecm 2>/dev/null || :
+    mkdir -p "$GADGET_DIR/strings/0x409" "$GADGET_DIR/configs/c.1/strings/0x409" "$GADGET_DIR/functions/ecm.usb0"
+    echo 0x1d6b > "$GADGET_DIR/idVendor"
+    echo 0x0104 > "$GADGET_DIR/idProduct"
+    echo "BananaOS" > "$GADGET_DIR/strings/0x409/manufacturer"
+    echo "DS Multiplayer Link" > "$GADGET_DIR/strings/0x409/product"
+    echo "ECM" > "$GADGET_DIR/configs/c.1/strings/0x409/configuration"
+    echo "$HOST_MAC" > "$GADGET_DIR/functions/ecm.usb0/host_addr"
+    echo "$DEV_MAC" > "$GADGET_DIR/functions/ecm.usb0/dev_addr"
+    ln -sf "$GADGET_DIR/functions/ecm.usb0" "$GADGET_DIR/configs/c.1/ecm.usb0"
+    udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    if [ -z "$udc" ]; then
+        echo "mp-usb: no UDC controller found in /sys/class/udc" >&2
+        teardown_configfs_gadget
+        return 1
+    fi
+    echo "$udc" > "$GADGET_DIR/UDC" || {
+        echo "mp-usb: failed to bind gadget to UDC $udc" >&2
+        teardown_configfs_gadget
+        return 1
+    }
+    return 0
+}
+
+configure_if() {
+    iface=$1
+    ip_addr=$2
+    ip link set "$iface" up || { echo "mp-usb: failed to bring $iface up" >&2; return 1; }
+    ip addr flush dev "$iface" 2>/dev/null || :
+    ip addr add "$ip_addr/24" dev "$iface" || { echo "mp-usb: failed to assign $ip_addr to $iface" >&2; return 1; }
+    ip route replace 255.255.255.255 dev "$iface" 2>/dev/null || :
+    return 0
+}
+
 bring_down_all() {
     old_if=$(sed -n 's/^if=//p' "$STATE" 2>/dev/null | head -n 1)
     if [ -n "$old_if" ] && [ -d "/sys/class/net/$old_if" ]; then
@@ -101,8 +260,7 @@ bring_down_all() {
         ip addr flush dev "$old_if" 2>/dev/null || :
         ip link set "$old_if" down 2>/dev/null || :
     fi
-    teardown_configfs_gadget
-    modprobe -r g_ether 2>/dev/null || :
+    unload_gadget
     rm -rf "$STATE_DIR"
 }
 
@@ -116,27 +274,161 @@ available)
     exit 1
     ;;
 
-host-up)
-    # USB HOST: VBUS ON, gadget strictly unloaded so this side acts purely as Host (cdc_ether).
+auto-up)
+    if ! has_g_ether && ! has_configfs_ecm; then
+        echo "mp-usb: g_ether/cdc_ether gadget missing in kernel (flash Track B BananaOS image)" >&2
+        exit 2
+    fi
+
+    timeout_sec=${2:-60}
+    case "$timeout_sec" in
+        ''|*[!0-9]*) timeout_sec=60 ;;
+    esac
+    [ "$timeout_sec" -gt 0 ] || timeout_sec=60
+
     bring_down_all
     mkdir -p "$STATE_DIR"
-    set_usb_role host || :
+    echo "$$" > "$AUTO_PID"
+
+    if ! load_gadget; then
+        bring_down_all
+        exit 3
+    fi
+
+    start_s=$(now_sec)
+    deadline=$((start_s + timeout_sec))
+    guest_if_up=""
+
+    while :; do
+        if [ -f "$CANCEL_FILE" ]; then
+            bring_down_all
+            echo "mp-usb: cancelled" >&2
+            exit 130
+        fi
+
+        # Host detection: incoming cdc_ether / cdc_ncm / rndis_host peer on OTG port (fd800000.usb).
+        if IF=$(find_host_peer_if); then
+            unload_gadget
+            guest_if_up=""
+            IF=""
+            for _ in 1 2 3 4; do
+                IF=$(find_host_peer_if) && break
+                sleep 0.25
+            done
+            if [ -n "$IF" ]; then
+                if ! configure_if "$IF" "$HOST_IP"; then
+                    bring_down_all
+                    exit 5
+                fi
+                cat > "$STATE" <<EOF
+role=host
+if=$IF
+ip=$HOST_IP
+EOF
+                rm -f "$AUTO_PID" "$CANCEL_FILE"
+                echo "host $HOST_IP $IF"
+                exit 0
+            fi
+            # Peer vanished mid-handover; restore gadget and keep polling.
+            load_gadget || :
+        fi
+
+        # Guest detection: DC/USB (fcc00000.usb) gadget enumerated and configured by Host.
+        if udc_configured; then
+            IF=$(find_gadget_if 2>/dev/null || true)
+            if [ -n "$IF" ]; then
+                if [ "$guest_if_up" != "$IF" ]; then
+                    if ! configure_if "$IF" "$GUEST_IP"; then
+                        bring_down_all
+                        exit 5
+                    fi
+                    guest_if_up=$IF
+                fi
+
+                # Wait up to 10s for Host IP 10.42.1.1 to respond so Guest never launches ahead of Host.
+                ping_end=$(($(now_sec) + 10))
+                while :; do
+                    if [ -f "$CANCEL_FILE" ]; then
+                        bring_down_all
+                        echo "mp-usb: cancelled" >&2
+                        exit 130
+                    fi
+                    if ping -c 1 -W 1 "$HOST_IP" >/dev/null 2>&1; then
+                        cat > "$STATE" <<EOF
+role=guest
+if=$IF
+ip=$GUEST_IP
+host_ip=$HOST_IP
+EOF
+                        rm -f "$AUTO_PID" "$CANCEL_FILE"
+                        echo "guest $GUEST_IP $HOST_IP $IF"
+                        exit 0
+                    fi
+                    if [ -f "$CANCEL_FILE" ]; then
+                        bring_down_all
+                        echo "mp-usb: cancelled" >&2
+                        exit 130
+                    fi
+                    udc_configured || { guest_if_up=""; break; }
+                    find_host_peer_if >/dev/null 2>&1 && break
+                    [ "$(now_sec)" -ge "$ping_end" ] && break
+                    sleep 0.25
+                done
+            fi
+        else
+            guest_if_up=""
+        fi
+
+        [ "$(now_sec)" -ge "$deadline" ] && break
+        sleep 0.5
+    done
+
+    bring_down_all
+    echo "mp-usb: timed out waiting for USB cable (${timeout_sec}s)" >&2
+    exit 4
+    ;;
+
+cancel)
+    mkdir -p "$STATE_DIR"
+    : > "$CANCEL_FILE"
+    pid=$(cat "$AUTO_PID" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || :
+            sleep 0.2
+        fi
+    fi
+    bring_down_all
+    has_dedicated_host_port || set_usb_role none || :
+    exit 0
+    ;;
+
+host-up)
+    # USB HOST: use dedicated always-on OTG host port (fd800000.usb) when present so DC/USB stays free to charge.
+    bring_down_all
+    mkdir -p "$STATE_DIR"
+    has_dedicated_host_port || set_usb_role host || :
 
     IF=""
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
-        IF=$(find_usb_net_if) && break
+        IF=$(find_host_peer_if) && break
         sleep 0.5
     done
     if [ -z "$IF" ]; then
-        echo "mp-usb: no USB peer detected (connect cable and start USB Guest on the other handheld first)" >&2
-        set_usb_role none || :
+        echo "mp-usb: no USB peer detected (connect Green -> OTG and Blue -> DC/USB)" >&2
+        bring_down_all
+        has_dedicated_host_port || set_usb_role none || :
         exit 4
     fi
 
-    ip link set "$IF" up || { echo "mp-usb: failed to bring $IF up" >&2; exit 5; }
-    ip addr flush dev "$IF" 2>/dev/null || :
-    ip addr add "$HOST_IP/24" dev "$IF"
-    ip route replace 255.255.255.255 dev "$IF" 2>/dev/null || :
+    if ! configure_if "$IF" "$HOST_IP"; then
+        bring_down_all
+        exit 5
+    fi
 
     cat > "$STATE" <<EOF
 role=host
@@ -148,7 +440,7 @@ EOF
     ;;
 
 guest-up)
-    # USB GUEST: Peripheral ONLY, VBUS OFF (never force host role).
+    # USB GUEST: Peripheral ONLY on DC/USB (fcc00000.usb), never force host role.
     if ! has_g_ether && ! has_configfs_ecm; then
         echo "mp-usb: g_ether/cdc_ether gadget missing in stock kernel (flash custom BananaOS Track B kernel)" >&2
         exit 2
@@ -156,54 +448,26 @@ guest-up)
 
     bring_down_all
     mkdir -p "$STATE_DIR"
-    set_usb_role device || :
-    gen_macs
-
-    if has_g_ether; then
-        modprobe g_ether "host_addr=$HOST_MAC" "dev_addr=$DEV_MAC" 2>"$STATE_DIR/modprobe.log" || {
-            echo "mp-usb: failed to load g_ether ($(cat "$STATE_DIR/modprobe.log" 2>/dev/null))" >&2
-            exit 3
-        }
-    else
-        [ -d /sys/kernel/config/usb_gadget ] || mount -t configfs none /sys/kernel/config 2>/dev/null || :
-        modprobe usb_f_ecm 2>/dev/null || :
-        mkdir -p "$GADGET_DIR/strings/0x409" "$GADGET_DIR/configs/c.1/strings/0x409" "$GADGET_DIR/functions/ecm.usb0"
-        echo 0x1d6b > "$GADGET_DIR/idVendor"
-        echo 0x0104 > "$GADGET_DIR/idProduct"
-        echo "BananaOS" > "$GADGET_DIR/strings/0x409/manufacturer"
-        echo "DS Multiplayer Link" > "$GADGET_DIR/strings/0x409/product"
-        echo "ECM" > "$GADGET_DIR/configs/c.1/strings/0x409/configuration"
-        echo "$HOST_MAC" > "$GADGET_DIR/functions/ecm.usb0/host_addr"
-        echo "$DEV_MAC" > "$GADGET_DIR/functions/ecm.usb0/dev_addr"
-        ln -sf "$GADGET_DIR/functions/ecm.usb0" "$GADGET_DIR/configs/c.1/ecm.usb0"
-        udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
-        if [ -z "$udc" ]; then
-            echo "mp-usb: no UDC controller found in /sys/class/udc" >&2
-            teardown_configfs_gadget
-            exit 3
-        fi
-        echo "$udc" > "$GADGET_DIR/UDC" || {
-            echo "mp-usb: failed to bind gadget to UDC $udc" >&2
-            teardown_configfs_gadget
-            exit 3
-        }
+    if ! load_gadget; then
+        bring_down_all
+        exit 3
     fi
 
     IF=""
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-        IF=$(find_usb_net_if) && break
+        IF=$(find_gadget_if) && break
         sleep 0.25
     done
     if [ -z "$IF" ]; then
-        echo "mp-usb: usb0 interface did not appear after loading gadget" >&2
+        echo "mp-usb: gadget interface did not appear after loading g_ether" >&2
         bring_down_all
         exit 4
     fi
 
-    ip link set "$IF" up || { echo "mp-usb: failed to bring $IF up" >&2; exit 5; }
-    ip addr flush dev "$IF" 2>/dev/null || :
-    ip addr add "$GUEST_IP/24" dev "$IF"
-    ip route replace 255.255.255.255 dev "$IF" 2>/dev/null || :
+    if ! configure_if "$IF" "$GUEST_IP"; then
+        bring_down_all
+        exit 5
+    fi
 
     cat > "$STATE" <<EOF
 role=guest
@@ -217,7 +481,7 @@ EOF
 
 down)
     bring_down_all
-    set_usb_role none || :
+    has_dedicated_host_port || set_usb_role none || :
     exit 0
     ;;
 
@@ -243,7 +507,7 @@ status)
     ;;
 
 *)
-    echo "usage: mp-usb available|host-up|guest-up|down|status" >&2
+    echo "usage: mp-usb available|auto-up [timeout]|cancel|host-up|guest-up|down|status" >&2
     exit 2
     ;;
 esac

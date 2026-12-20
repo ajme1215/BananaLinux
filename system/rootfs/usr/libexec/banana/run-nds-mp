@@ -13,13 +13,31 @@ L=/data/banana/logs/bananads-mp
 STATES=/data/states/pixelado-core-bananads
 mkdir -p "$D" "$L" /data/saves/nds "$STATES"
 
-# Resolve pixelado-core-bananads: BANANA partition first (/data/banana/mp), then read-only rootfs (/usr/bin),
-# then an existing Pixelado Party installation if present.
+# Always clean up any active USB multiplayer link on emulator exit or launch failure.
+MP_USB_CLEANED=0
+cleanup_mp_usb() {
+    [ "$MP_USB_CLEANED" = 1 ] && return 0
+    MP_USB_CLEANED=1
+    trap - EXIT INT TERM HUP
+    for helper in /usr/libexec/banana/mp-usb /data/banana/mp/mp-usb; do
+        if [ -f "$helper" ]; then
+            /bin/sh "$helper" down >/dev/null 2>&1 || :
+            break
+        fi
+    done
+}
+trap 'cleanup_mp_usb' EXIT
+trap 'cleanup_mp_usb; exit 130' INT
+trap 'cleanup_mp_usb; exit 143' TERM
+trap 'cleanup_mp_usb; exit 129' HUP
+
+# Resolve pixelado-core-bananads: system rootfs (/usr/bin) first so Track B updates are never
+# shadowed by stale Track A /data/banana/mp/ files, with /data/banana/mp and Pixelado Party fallbacks.
 EMU=${BANANADS_MP_EMU:-}
 if [ -z "$EMU" ]; then
     for cand in \
-        /data/banana/mp/pixelado-core-bananads \
         /usr/bin/pixelado-core-bananads \
+        /data/banana/mp/pixelado-core-bananads \
         /data/store/apps/pixelado-party/cores/ds/pixelado-core-bananads; do
         if [ -f "$cand" ]; then
             EMU=$cand
@@ -29,7 +47,7 @@ if [ -z "$EMU" ]; then
 fi
 [ -n "$EMU" ] && { [ -x "$EMU" ] || chmod a+x "$EMU" 2>/dev/null; }
 if [ -z "$EMU" ] || [ ! -x "$EMU" ]; then
-    echo "run-nds-mp: pixelado-core-bananads not found (expected /data/banana/mp/pixelado-core-bananads or /usr/bin/pixelado-core-bananads)" >&2
+    echo "run-nds-mp: pixelado-core-bananads not found (expected /usr/bin/pixelado-core-bananads or /data/banana/mp/pixelado-core-bananads)" >&2
     exit 3
 fi
 
@@ -166,4 +184,6 @@ fi
 
 echo "run-nds-mp: $ROM on $EMU (wifi.local=${BANANADS_WIFI_LOCAL:-default} players=${BANANADS_WIFI_LOCAL_PLAYERS:-default} boot=${BANANADS_BOOT:-game} grace=${BANANADS_LAN_GRACE_MS}ms)" >&2
 cd "$D" || exit 1
-exec "$EMU" "$ROM"
+"$EMU" "$ROM"
+rc=$?
+exit "$rc"
